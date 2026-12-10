@@ -1,0 +1,98 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.pytype/
+
+# Virtual environments and local Python tooling
+.venv/
+venv/
+env/
+ENV/
+windows/.venv/
+*.egg-info/
+.eggs/
+
+# ===== Windows App / PyInstaller =====
+windows/build/
+windows/dist/
+windows/*.spec
+windows/*.log
+
+# ===== Android / Gradle =====
+.gradle/
+**/.gradle/
+android/build/
+android/app/build/
+**/local.properties
+*.apk
+*.aab
+*.apks
+*.aab.zip
+*.jks
+*.keystore
+
+# Generated Android/Gradle reports
+**/captures/
+**/outputs/logs/
+**/reports/
+
+# ===== IDEs and editor metadata =====
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# ===== Operating system files =====
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ===== Logs, temporary files and caches =====
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*.orig
+*.rej
+*.pid
+*.seed
+.cache/
+tmp/
+temp/
+
+# ===== Environment and secrets =====
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.crt
+*.cer
+secrets/
+.secret/
+credentials/
+
+# ===== Local tooling =====
+node_modules/
+.claude
