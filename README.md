@@ -27,3 +27,33 @@ audiohub/
 │   └── testing.md             # Automated test commands and hardware acceptance checklist
 ├── android/                   # Android application (Kotlin, API 29+): Publisher + Listener
 └── windows/                   # Windows application (Python 3.12+): Publisher + Listener
+```
+
+## Security Scope
+
+AudioHub v1.0 is designed strictly for **trusted local area networks (LAN)**. It has no cloud services, user accounts, encryption, authentication, or disk audio recording. Do not expose its ports to the public internet.
+
+## Quick Start & Verification
+
+### Windows (`windows/`)
+
+```bash
+cd windows
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install -e . pytest
+python -m compileall src tests
+python -m pytest
+python -m audio_hub
+```
+
+### Android (`android/`)
+
+Open `android/` in Android Studio (Android SDK 35, JDK 17) or run via Gradle wrapper:
+
+```bash
+cd android
+./gradlew testDebugUnitTest assembleDebug
+```
+
+*(On Windows, use `gradlew.bat` instead of `./gradlew`.)*
