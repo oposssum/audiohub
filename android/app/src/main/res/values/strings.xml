@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AudioHub</string>
+
+    <string name="section_mode">Operating Mode</string>
+    <string name="mode_listen">Listen (Receiver)</string>
+    <string name="mode_broadcast">Broadcast (Publisher)</string>
+
+    <string name="section_discovered">Available Publishers in LAN</string>
+    <string name="empty_discovered">No publishers found. Tap Refresh or enter IP below.</string>
+    <string name="btn_refresh">Refresh</string>
+    <string name="btn_scanning">Scanning…</string>
+
+    <string name="section_connection">Connection &amp; Playback</string>
+    <string name="label_host">Host IP</string>
+    <string name="hint_host">192.168.1.10</string>
+    <string name="label_port">TCP Port</string>
+    <string name="hint_port">45800</string>
+
+    <string name="label_buffer_profile">Jitter Buffer Profile</string>
+    <string name="profile_stable_wifi">Stable Wi-Fi (~100 ms)</string>
+    <string name="profile_low_latency">Low Latency (~45 ms)</string>
+
+    <string name="label_auto_reconnect">Auto-reconnect on disconnect</string>
+    <string name="label_volume">Playback Volume</string>
+    <string name="volume_percent_fmt">%1$d%%</string>
+
+    <string name="btn_connect">Connect</string>
+    <string name="btn_disconnect">Disconnect</string>
+    <string name="status_idle_listen">Idle — select a publisher or enter IP</string>
+    <string name="listen_stats_fmt">Buffer: %1$d/%2$d frames • Packets: %3$d • Lost: %4$d</string>
+
+    <string name="section_broadcast">Broadcast Settings</string>
+    <string name="label_publisher_name">Device Name</string>
+    <string name="hint_publisher_name">Android Device</string>
+    <string name="broadcast_endpoint_fmt">Wi-Fi Endpoint: %1$s:%2$d</string>
+    <string name="broadcast_listeners_fmt">Listeners: %1$d/%2$d</string>
+    <string name="btn_start_broadcast">Start Broadcast</string>
+    <string name="btn_stop_broadcast">Stop Broadcast</string>
+    <string name="status_idle_broadcast">Idle — ready to stream device audio</string>
+
+    <string name="error_record_audio_denied">RECORD_AUDIO permission is required for AudioPlaybackCapture.</string>
+    <string name="error_media_projection_denied">Screen/audio capture permission was denied.</string>
+</resources>
