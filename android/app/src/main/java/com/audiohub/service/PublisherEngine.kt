@@ -324,8 +324,11 @@ class PublisherEngine(
             currentDiscSock = discoverySocket
             currentMediaSock = mediaSocket
             departingStreamId = activeStreamId
-            activeSessions = sessions.values.toList()
-            sessions.clear()
+            val drained = ArrayList<ClientSession>(sessions.size)
+            for (key in sessions.keys.toList()) {
+                sessions.remove(key)?.let { drained.add(it) }
+            }
+            activeSessions = drained
             frameQueue.clear()
         }
         emitStatus()
@@ -649,7 +652,7 @@ class PublisherEngine(
             val samplesInFrame = (frame.size / ProtocolConstants.BYTES_PER_SAMPLE).toULong()
             timestampSamples = ts + samplesInFrame
 
-            val activeSessions = sessions.values.toList()
+            val activeSessions = sessions.keys.mapNotNull { sessions[it] }
             if (activeSessions.isEmpty()) {
                 continue
             }
