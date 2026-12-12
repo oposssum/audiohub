@@ -418,3 +418,26 @@ def test_audio_callback_is_isolated_from_on_frame_and_handles_disconnect() -> No
         assert disconnect_reasons == ["Audio capture device disconnected"]
     finally:
         capture.stop()
+
+def test_audio_capture_falls_back_when_low_latency_rejected_by_wasapi_driver() -> None:
+    fake_sd = _FakeSoundDeviceModule()
+    original_raw_input = fake_sd.RawInputStream
+
+    def _reject_low_latency(**kwargs: Any) -> _FakeRawInputStream:
+        if kwargs.get("latency") == "low":
+            raise _FakePortAudioError("Invalid device latency for WASAPI loopback")
+        return original_raw_input(**kwargs)
+
+    fake_sd.RawInputStream = _reject_low_latency  # type: ignore[method-assign]
+
+    capture = AudioCapture(
+        config=PublisherCaptureConfig(device=4, latency="low"),
+        sd_module=fake_sd,
+    )
+    capture.start()
+    try:
+        assert capture.is_running is True
+        assert len(fake_sd.opened_streams) == 1
+        assert fake_sd.opened_streams[0].kwargs.get("latency") == "high"
+    finally:
+        capture.stop()

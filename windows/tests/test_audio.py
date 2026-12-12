@@ -243,3 +243,31 @@ def test_apply_volume_pcm16_scales_and_clamps() -> None:
         apply_volume_pcm16(raw, float("nan"))
     with pytest.raises(ValueError):
         apply_volume_pcm16(raw, True)  # type: ignore[arg-type]
+
+def test_jitter_buffer_set_profile_switches_thresholds_on_the_fly() -> None:
+    jb = JitterBuffer(profile=BufferProfile.STABLE_WIFI)
+    frames = [_make_sine_frame(i * 10) for i in range(35)]
+    for seq, frame in enumerate(frames):
+        jb.push_packet(seq, frame)
+
+    assert jb.profile is BufferProfile.STABLE_WIFI
+    assert jb.target_frames == 20
+    assert jb.max_frames == 60
+    assert jb.buffered_frames == 35
+    assert jb.ready is True
+
+    # Switching to LOW_LATENCY shrinks max_frames to 27 and trims oldest frames without resetting
+    jb.set_profile(BufferProfile.LOW_LATENCY)
+    assert jb.profile is BufferProfile.LOW_LATENCY
+    assert jb.target_frames == 9
+    assert jb.max_frames == 27
+    assert jb.buffered_frames == 27
+    assert jb.ready is True
+    assert jb.stats().overflow_drops == 8
+    assert jb.pop_frame() == frames[8]
+
+    # Switching back to STABLE_WIFI updates targets cleanly
+    jb.set_profile(BufferProfile.STABLE_WIFI)
+    assert jb.profile is BufferProfile.STABLE_WIFI
+    assert jb.target_frames == 20
+    assert jb.max_frames == 60

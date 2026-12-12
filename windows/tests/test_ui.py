@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import tkinter as tk
 from pathlib import Path
@@ -104,6 +105,25 @@ def _pump_tk(root: tk.Tk, app: AudioHubApp | None = None, *, delay_sec: float = 
     root.update()
 
 
+def _wait_tk_until(
+    root: tk.Tk,
+    app: AudioHubApp,
+    predicate: Any,
+    *,
+    timeout_sec: float = 1.5,
+) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        app.flush_ui()
+        root.update()
+        if predicate():
+            return
+        time.sleep(0.01)
+    app.flush_ui()
+    root.update()
+    assert predicate()
+
+
 def test_asyncio_bridge_executes_coroutines_and_stops_cleanly() -> None:
     bridge = AsyncioBridge()
     bridge.start()
@@ -146,9 +166,8 @@ def test_ui_listen_discovery_controls_and_persistence(tmp_path: Path) -> None:
         poll_interval_ms=25,
     )
     try:
-        _pump_tk(root, app, delay_sec=0.08)
+        _wait_tk_until(root, app, lambda: len(app.discovered_publishers) == 1)
         assert app.current_mode is AppMode.LISTEN
-        assert len(app.discovered_publishers) == 1
 
         # Select discovered publisher -> populates Host and Port fields
         app.select_discovered_index(0)
@@ -209,16 +228,15 @@ def test_ui_mutually_exclusive_modes_and_broadcast_lifecycle(tmp_path: Path) -> 
         app.switch_mode(AppMode.BROADCAST)
         app.publisher_name_var.set("DeskStation")
         app.toggle_broadcast()
-        _pump_tk(root, app, delay_sec=0.12)
+        _wait_tk_until(root, app, lambda: app.is_broadcasting)
 
-        assert app.is_broadcasting is True
         assert "Listeners: 0/5" in app.listeners_count_var.get()
         assert len(fake_sd.input_streams) == 1
         assert fake_sd.input_streams[0].started is True
 
         # Switching back to Listen mode MUST stop the active Broadcast automatically
         app.switch_mode(AppMode.LISTEN)
-        _pump_tk(root, app, delay_sec=0.12)
+        _pump_tk(root, app, delay_sec=0.06)
 
         assert app.current_mode is AppMode.LISTEN
         assert app.is_broadcasting is False
@@ -229,4 +247,115 @@ def test_ui_mutually_exclusive_modes_and_broadcast_lifecycle(tmp_path: Path) -> 
         saved = load_settings(cfg_path)
         assert saved.publisher_name == "DeskStation"
     finally:
+        app.shutdown()
+
+
+def test_ui_broadcast_start_failure_reports_error_and_keeps_poll_loop_alive(tmp_path: Path) -> None:
+    root = _create_tk_root()
+    cfg_path = tmp_path / "config.json"
+    fake_sd = _FakeSoundDevice()
+
+    def _failing_raw_input(**_kwargs: Any) -> _FakeRawStream:
+        raise RuntimeError("Simulated WASAPI loopback open failure")
+
+    fake_sd.RawInputStream = _failing_raw_input  # type: ignore[method-assign]
+
+    async def _empty_discover(**_kwargs: Any) -> list[DiscoveredPublisher]:
+        return []
+
+    def _ephemeral_server_factory(**kwargs: Any) -> PublisherServer:
+        kwargs["bind_host"] = "127.0.0.1"
+        kwargs["tcp_port"] = 0
+        kwargs["discovery_port"] = 0
+        kwargs["bye_broadcast_port"] = 0
+        return PublisherServer(**kwargs)
+
+    app = AudioHubApp(
+        root,
+        config_path=cfg_path,
+        sd_module=fake_sd,
+        discover_fn=_empty_discover,
+        server_factory=_ephemeral_server_factory,
+        poll_interval_ms=25,
+    )
+    try:
+        app.switch_mode(AppMode.BROADCAST)
+        app.toggle_broadcast()
+        # Second immediate click while starting must be ignored
+        app.toggle_broadcast()
+        _wait_tk_until(
+            root,
+            app,
+            lambda: (
+                app.broadcast_button_var.get() == "Start Broadcast"
+                and "Broadcast failed:" in app.broadcast_status_var.get()
+            ),
+        )
+
+        assert app.is_broadcasting is False
+        assert "Simulated WASAPI loopback open failure" in app.broadcast_status_var.get()
+        assert app._poll_after_id is not None
+    finally:
+        app.shutdown()
+
+
+def test_ui_buffer_profile_switch_to_low_latency_preserves_active_listener_session(
+    tmp_path: Path,
+) -> None:
+    root = _create_tk_root()
+    cfg_path = tmp_path / "config.json"
+    fake_sd = _FakeSoundDevice()
+
+    async def _empty_discover(**_kwargs: Any) -> list[DiscoveredPublisher]:
+        return []
+
+    server = PublisherServer(
+        publisher_name="AndroidPub",
+        bind_host="127.0.0.1",
+        tcp_port=0,
+        discovery_port=0,
+        bye_broadcast_port=0,
+    )
+    app = AudioHubApp(
+        root,
+        config_path=cfg_path,
+        sd_module=fake_sd,
+        discover_fn=_empty_discover,
+        poll_interval_ms=25,
+    )
+    try:
+        app._bridge.submit(server.start()).result(timeout=1.0)
+        app.host_var.set("127.0.0.1")
+        app.port_var.set(str(server.tcp_port))
+
+        app.start_listen()
+        _wait_tk_until(root, app, lambda: app.is_listening and server.listeners_count == 1)
+        assert app.listen_button_var.get() == "Disconnect"
+        initial_streams_count = len(fake_sd.output_streams)
+
+        # Hot-switch buffer profile to Low Latency during active stream
+        app.buffer_profile_var.set(BufferProfile.LOW_LATENCY.display_name)
+        app._on_buffer_profile_changed()
+        _pump_tk(root, app, delay_sec=0.06)
+
+        assert app.is_listening is True
+        assert app.listen_button_var.get() == "Disconnect"
+        assert app._audio_output.is_running is True
+        assert app._jitter_buffer.profile is BufferProfile.LOW_LATENCY
+        assert app._jitter_buffer.target_frames == 9
+        assert app._jitter_buffer.max_frames == 27
+        assert server.listeners_count == 1
+        assert len(fake_sd.output_streams) == initial_streams_count
+
+        # Manual disconnect and reconnect under Low Latency must also succeed cleanly
+        app.stop_listen()
+        _wait_tk_until(root, app, lambda: not app.is_listening and server.listeners_count == 0)
+
+        app.start_listen()
+        _wait_tk_until(root, app, lambda: app.is_listening and server.listeners_count == 1)
+        assert app.listen_button_var.get() == "Disconnect"
+        assert app._audio_output.is_running is True
+    finally:
+        with contextlib.suppress(Exception):
+            app._bridge.submit(server.stop()).result(timeout=1.0)
         app.shutdown()

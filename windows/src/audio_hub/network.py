@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from audio_hub.audio import JitterBuffer
+from audio_hub.audio import BufferProfile, JitterBuffer
 from audio_hub.protocol import (
     CONNECTION_TIMEOUT_SEC,
     DEFAULT_CONTROL_PORT,
@@ -239,6 +239,9 @@ class ListenerClient:
         with self._lock:
             self._auto_reconnect = bool(enabled)
 
+    def set_buffer_profile(self, profile: BufferProfile) -> None:
+        self._jitter_buffer.set_profile(profile)
+
     def status(self) -> ListenerStatus:
         """Return a thread-safe status snapshot."""
         with self._lock:
@@ -442,7 +445,7 @@ class ListenerClient:
                 except ControlProtocolError as exc:
                     with contextlib.suppress(Exception):
                         writer.write(encode_control(make_error(exc.code, str(exc))))
-                        await writer.drain()
+                        await asyncio.wait_for(writer.drain(), timeout=0.2)
                     raise ListenerError(str(exc), code=exc.code) from exc
 
                 msg_type = msg["type"]
@@ -464,7 +467,7 @@ class ListenerClient:
             if writer is not None:
                 writer.close()
                 with contextlib.suppress(Exception):
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
 
             if udp_transport is not None:
                 udp_transport.close()
@@ -480,7 +483,7 @@ class ListenerClient:
             if stop_event.is_set() or writer.is_closing():
                 return
             writer.write(encode_control(make_heartbeat(counter)))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=self._connection_timeout_sec)
             counter += 1
 
     def _on_media_datagram(self, data: bytes) -> None:

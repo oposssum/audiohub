@@ -22,6 +22,8 @@ from audio_hub.protocol import (
     SAMPLE_WIDTH,
 )
 
+import inspect
+
 SILENCE_FRAME = b"\x00" * PAYLOAD_BYTES
 _INV_SQRT2 = 0.7071067811865475
 
@@ -124,10 +126,23 @@ def _build_wasapi_loopback_settings(sd_module: Any) -> Any:
         raise AudioCaptureError(
             "sounddevice build does not expose WasapiSettings for Windows WASAPI loopback"
         )
+    accepts_auto_convert = False
     try:
-        return wasapi_cls(loopback=True)
+        params = inspect.signature(wasapi_cls).parameters
+        accepts_auto_convert = "auto_convert" in params
+    except (TypeError, ValueError):
+        accepts_auto_convert = False
+
+    kwargs: dict[str, Any] = {"loopback": True}
+    if accepts_auto_convert:
+        kwargs["auto_convert"] = True
+    try:
+        return wasapi_cls(**kwargs)
     except TypeError:
-        settings = wasapi_cls()
+        fallback_kwargs: dict[str, Any] = {}
+        if accepts_auto_convert:
+            fallback_kwargs["auto_convert"] = True
+        settings = wasapi_cls(**fallback_kwargs)
         settings.loopback = True
         return settings
 
@@ -503,32 +518,52 @@ class AudioCapture:
             if ch >= 1 and ch not in dedup_channels:
                 dedup_channels.append(ch)
 
+        sr_candidates: list[int] = [native_sr]
+        if SAMPLE_RATE not in sr_candidates:
+            sr_candidates.append(SAMPLE_RATE)
+
+        latency_candidates: list[str | float | None] = [self._config.latency]
+        if self._config.latency == "low":
+            latency_candidates.extend(["high", None])
+        elif None not in latency_candidates:
+            latency_candidates.append(None)
+
         err_types = _portaudio_error_types(self._sd)
         opened_stream: Any | None = None
+        opened_sr = native_sr
         opened_channels = CHANNELS
         last_exc: BaseException | None = None
 
-        for ch in dedup_channels:
-            stream: Any | None = None
-            try:
-                stream = self._sd.RawInputStream(
-                    samplerate=native_sr,
-                    blocksize=self._config.blocksize,
-                    device=dev_info.index,
-                    channels=ch,
-                    dtype="int16",
-                    latency=self._config.latency,
-                    extra_settings=wasapi_settings,
-                    callback=self._audio_callback,
-                    finished_callback=self._handle_stream_finished,
-                )
-                stream.start()
-                opened_stream = stream
-                opened_channels = ch
+        for sr in sr_candidates:
+            for ch in dedup_channels:
+                for lat in latency_candidates:
+                    stream: Any | None = None
+                    try:
+                        stream_kwargs: dict[str, Any] = {
+                            "samplerate": sr,
+                            "blocksize": self._config.blocksize,
+                            "device": dev_info.index,
+                            "channels": ch,
+                            "dtype": "int16",
+                            "extra_settings": wasapi_settings,
+                            "callback": self._audio_callback,
+                            "finished_callback": self._handle_stream_finished,
+                        }
+                        if lat is not None:
+                            stream_kwargs["latency"] = lat
+                        stream = self._sd.RawInputStream(**stream_kwargs)
+                        stream.start()
+                        opened_stream = stream
+                        opened_sr = sr
+                        opened_channels = ch
+                        break
+                    except err_types as exc:
+                        last_exc = exc
+                        self._close_stream_quietly(stream)
+                if opened_stream is not None:
+                    break
+            if opened_stream is not None:
                 break
-            except err_types as exc:
-                last_exc = exc
-                self._close_stream_quietly(stream)
 
         if opened_stream is None:
             raise AudioCaptureError(f"Unable to start WASAPI loopback stream: {last_exc}") from last_exc
@@ -536,7 +571,7 @@ class AudioCapture:
         with self._lock:
             self._stream = opened_stream
             self._converter = Stereo48kConverter(
-                input_sample_rate=native_sr,
+                input_sample_rate=opened_sr,
                 input_channels=opened_channels,
             )
             self._raw_queue.clear()
@@ -544,7 +579,7 @@ class AudioCapture:
             self._running = True
             self._disconnected = False
             self._active_device_name = dev_info.name
-            self._active_sample_rate = native_sr
+            self._active_sample_rate = opened_sr
             self._active_channels = opened_channels
             self._last_audio_monotonic = time.monotonic()
             self._last_status = ""

@@ -10,9 +10,10 @@ from typing import Any
 
 import sounddevice as sd
 
-from audio_hub.audio import JitterBuffer, apply_volume_pcm16
+from audio_hub.audio import BufferProfile, JitterBuffer, apply_volume_pcm16
 from audio_hub.config import MAX_VOLUME, MIN_VOLUME, ListenerAudioConfig
 from audio_hub.protocol import BYTES_PER_SAMPLE, CHANNELS
+from audio_hub.audio import BufferProfile, JitterBuffer, apply_volume_pcm16
 
 
 class AudioOutputError(RuntimeError):
@@ -221,6 +222,13 @@ class AudioOutput:
         with self._lock:
             self._volume = float(volume)
             self._config = replace(self._config, volume=float(volume))
+
+    def set_buffer_profile(self, profile: BufferProfile) -> None:
+        """Update buffer profile metadata without restarting the active PortAudio stream."""
+        if not isinstance(profile, BufferProfile):
+            raise ValueError("profile must be a BufferProfile instance")
+        with self._lock:
+            self._config = replace(self._config, buffer_profile=profile)
 
     def start(self) -> None:
         """Open and start the PortAudio output stream."""

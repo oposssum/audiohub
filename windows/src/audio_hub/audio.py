@@ -189,15 +189,35 @@ class JitterBuffer:
 
     @property
     def profile(self) -> BufferProfile:
-        return self._profile
+        with self._lock:
+            return self._profile
 
     @property
     def target_frames(self) -> int:
-        return self._target_frames
+        with self._lock:
+            return self._target_frames
 
     @property
     def max_frames(self) -> int:
-        return self._max_frames
+        with self._lock:
+            return self._max_frames
+
+    def set_profile(self, profile: BufferProfile) -> None:
+        """Switch latency profile on the fly without discarding buffered audio."""
+        if not isinstance(profile, BufferProfile):
+            raise ValueError("profile must be a BufferProfile instance")
+        with self._lock:
+            self._profile = profile
+            self._target_frames = profile.target_frames
+            self._max_frames = profile.max_frames
+            while len(self._queue) > self._max_frames:
+                self._queue.popleft()
+                self._overflow_drops += 1
+            if self._ema_depth > float(self._max_frames):
+                self._ema_depth = float(self._max_frames)
+            if not self._ready and len(self._queue) >= self._target_frames:
+                self._ready = True
+                self._ema_depth = float(len(self._queue))
 
     @property
     def ready(self) -> bool:

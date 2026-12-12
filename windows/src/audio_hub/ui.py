@@ -43,7 +43,7 @@ from audio_hub.publisher_server import (
     PublisherState,
     get_local_lan_ip,
 )
-from audio_hub.settings import AppMode, AppSettings, load_settings, save_settings
+from audio_hub.settings import AppMode, load_settings, save_settings
 
 _SYSTEM_DEFAULT_OUTPUT_LABEL = "System Default"
 _SYSTEM_DEFAULT_CAPTURE_LABEL = "System Default (WASAPI Loopback)"
@@ -149,6 +149,7 @@ class AudioHubApp:
         self._publisher_server: PublisherServer | None = None
         self._audio_capture: AudioCapture | None = None
         self._broadcasting = False
+        self._broadcast_starting = False
         self._capture_devices_map: dict[str, int | str | None] = {_SYSTEM_DEFAULT_CAPTURE_LABEL: None}
 
         # Tk variables (accessed strictly on the main UI thread)
@@ -428,7 +429,7 @@ class AudioHubApp:
     def switch_mode(self, new_mode: AppMode) -> None:
         """Switch between mutually exclusive Listen and Broadcast modes safely."""
         self.mode_var.set(new_mode.value)
-        if new_mode is AppMode.LISTEN and self._broadcasting:
+        if new_mode is AppMode.LISTEN and (self._broadcasting or self._broadcast_starting):
             self.stop_broadcast()
         elif new_mode is AppMode.BROADCAST and self._listener_active:
             self.stop_listen()
@@ -449,7 +450,8 @@ class AudioHubApp:
             try:
                 items = fut.result()
             except Exception as exc:
-                self._schedule_ui(lambda: self._apply_discovered_publishers([], error=str(exc)))
+                err_text = str(exc)
+                self._schedule_ui(lambda: self._apply_discovered_publishers([], error=err_text))
                 return
             self._schedule_ui(lambda: self._apply_discovered_publishers(items))
 
@@ -523,7 +525,7 @@ class AudioHubApp:
             self.listen_status_var.set("Error: Port must be between 1 and 65535")
             return
 
-        if self._broadcasting:
+        if self._broadcasting or self._broadcast_starting:
             self.stop_broadcast()
 
         self._update_settings(last_host=host, last_port=port)
@@ -535,6 +537,7 @@ class AudioHubApp:
             self.listen_status_var.set(f"Audio output error: {exc}")
             return
 
+        self._listener_client.set_auto_reconnect(bool(self.auto_reconnect_var.get()))
         self._listener_active = True
         self.listen_button_var.set("Disconnect")
         self.listen_status_var.set(f"Connecting to {host}:{port}...")
@@ -550,6 +553,8 @@ class AudioHubApp:
             self._bridge.submit(self._listener_client.disconnect())
 
     def toggle_broadcast(self) -> None:
+        if self._broadcast_starting:
+            return
         if self._broadcasting:
             self.stop_broadcast()
         else:
@@ -557,7 +562,7 @@ class AudioHubApp:
 
     def start_broadcast(self) -> None:
         """Start PublisherServer and WASAPI Loopback AudioCapture."""
-        if self._broadcasting:
+        if self._broadcasting or self._broadcast_starting:
             return
         if self._listener_active:
             self.stop_listen()
@@ -580,6 +585,7 @@ class AudioHubApp:
             on_device_disconnected=self._on_capture_device_disconnected,
         )
 
+        self._broadcast_starting = True
         self.broadcast_button_var.set("Starting...")
         self.broadcast_status_var.set("Starting WASAPI loopback and network server...")
 
@@ -596,7 +602,8 @@ class AudioHubApp:
             try:
                 started_server, started_capture = fut.result()
             except (PublisherServerError, AudioCaptureError, Exception) as exc:
-                self._schedule_ui(lambda: self._on_broadcast_start_failed(str(exc)))
+                err_text = str(exc)
+                self._schedule_ui(lambda: self._on_broadcast_start_failed(err_text))
                 return
             self._schedule_ui(
                 lambda: self._on_broadcast_started(started_server, started_capture)
@@ -610,7 +617,8 @@ class AudioHubApp:
         server: PublisherServer,
         capture: AudioCapture,
     ) -> None:
-        if self._shutting_down:
+        self._broadcast_starting = False
+        if self._shutting_down or self.current_mode is not AppMode.BROADCAST:
             capture.stop()
             with contextlib.suppress(Exception):
                 self._bridge.submit(server.stop())
@@ -627,6 +635,7 @@ class AudioHubApp:
         )
 
     def _on_broadcast_start_failed(self, error_text: str) -> None:
+        self._broadcast_starting = False
         self._broadcasting = False
         self._publisher_server = None
         self._audio_capture = None
@@ -640,6 +649,7 @@ class AudioHubApp:
         self._audio_capture = None
         self._publisher_server = None
         self._broadcasting = False
+        self._broadcast_starting = False
 
         if capture is not None:
             capture.stop()
@@ -651,20 +661,19 @@ class AudioHubApp:
         self.listeners_count_var.set(f"Listeners: 0/{MAX_LISTENERS}")
         self.broadcast_status_var.set("Broadcast stopped")
 
-    def _on_output_device_changed(self, _event: Any = None) -> None:
+    def _on_output_device_changed(self) -> None:
         label = self.output_device_var.get().strip()
         if label in self._output_devices_map:
-            device = self._output_devices_map[label]
-        elif not label or label == "System Default":
-            device = None
+            selected = self._output_devices_map[label]
+        elif not label or label == _SYSTEM_DEFAULT_OUTPUT_LABEL:
+            selected = None
         else:
-            device = label
-        self._update_settings(output_device=device)
-        if self._audio_output is not None:
-            try:
-                self._audio_output.set_device(device)
-            except AudioOutputError as exc:
-                self.status_var.set(str(exc))
+            selected = label
+        self._update_settings(output_device=selected)
+        try:
+            self._audio_output.set_device(selected)
+        except AudioOutputError as exc:
+            self.listen_status_var.set(f"Output device error: {exc}")
 
     def _on_buffer_profile_changed(self) -> None:
         label = self.buffer_profile_var.get()
@@ -677,25 +686,9 @@ class AudioHubApp:
             return
 
         self._update_settings(buffer_profile=profile)
-        was_listening = self._listener_active
-        if was_listening:
-            self.stop_listen()
-
-        self._jitter_buffer = JitterBuffer(profile=profile)
-        self._audio_output = AudioOutput(
-            self._jitter_buffer,
-            config=ListenerAudioConfig(
-                output_device=self._settings.output_device,
-                buffer_profile=profile,
-                volume=self._settings.volume,
-            ),
-            sd_module=self._sd_module,
-            on_device_disconnected=self._on_output_device_disconnected,
-        )
-        self._listener_client = self._build_listener_client()
-
-        if was_listening:
-            self.start_listen()
+        self._jitter_buffer.set_profile(profile)
+        self._audio_output.set_buffer_profile(profile)
+        self._listener_client.set_buffer_profile(profile)
 
     def _on_auto_reconnect_changed(self) -> None:
         enabled = bool(self.auto_reconnect_var.get())
@@ -713,15 +706,20 @@ class AudioHubApp:
         self._audio_output.set_volume(gain)
         self._update_settings(volume=gain)
 
-    def _on_capture_device_changed(self, _event: Any = None) -> None:
+    def _on_capture_device_changed(self) -> None:
         label = self.capture_device_var.get().strip()
         if label in self._capture_devices_map:
-            device = self._capture_devices_map[label]
-        elif not label or label == "System Default":
-            device = None
+            selected = self._capture_devices_map[label]
+        elif not label or label == _SYSTEM_DEFAULT_CAPTURE_LABEL:
+            selected = None
         else:
-            device = label
-        self._update_settings(capture_device=device)
+            selected = label
+        self._update_settings(capture_device=selected)
+        if self._audio_capture is not None and self._broadcasting:
+            try:
+                self._audio_capture.set_device(selected)
+            except AudioCaptureError as exc:
+                self.broadcast_status_var.set(f"Capture device error: {exc}")
 
     def _on_listener_state_change(self, state: ListenerState, detail: str) -> None:
         def _apply() -> None:
@@ -831,6 +829,12 @@ class AudioHubApp:
             with contextlib.suppress(tk.TclError):
                 self._root.after_cancel(self._poll_after_id)
             self._poll_after_id = None
+
+        while True:
+            try:
+                self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
 
         raw_pub_name = self.publisher_name_var.get().strip()
         self._update_settings(publisher_name=raw_pub_name)
