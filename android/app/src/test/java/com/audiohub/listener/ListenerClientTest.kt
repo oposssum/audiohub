@@ -270,6 +270,63 @@ class ListenerClientTest {
     }
 
     @Test
+    fun lanDiscoveryQueriesAdditionalBroadcastTargetsAndDeduplicatesStreamId() {
+        val responderSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val streamId = UUID.randomUUID()
+        val running = AtomicBoolean(true)
+        val receivedProbes = CopyOnWriteArrayList<String>()
+
+        val responderThread = Thread({
+            val buf = ByteArray(1024)
+            while (running.get() && !responderSocket.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    responderSocket.receive(pkt)
+                } catch (_: Exception) {
+                    break
+                }
+                val msg = ProtocolCodec.decodeDiscovery(pkt.data, pkt.length)
+                if (msg is DiscoveryMessage.Discover) {
+                    receivedProbes.add(msg.nonce)
+                    val announce = ProtocolCodec.encodeDiscovery(
+                        DiscoveryMessage.Announce(
+                            nonce = msg.nonce,
+                            streamId = streamId,
+                            publisherName = "Studio PC",
+                            platform = "windows",
+                            tcpPort = 45800,
+                            listeners = 0,
+                            maxListeners = 5,
+                        ),
+                    )
+                    responderSocket.send(DatagramPacket(announce, announce.size, pkt.address, pkt.port))
+                }
+            }
+        }, "mock-multi-target-discovery").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            val found = LanDiscoveryClient.discover(
+                broadcastAddress = "127.0.0.1",
+                additionalBroadcastAddresses = listOf("127.0.0.1"),
+                discoveryPort = responderSocket.localPort,
+                timeoutMs = 200L,
+                retries = 1,
+                bindHost = "127.0.0.1",
+            )
+            assertEquals(2, receivedProbes.size)
+            assertEquals(1, found.size)
+            assertEquals(streamId, found.single().streamId)
+        } finally {
+            running.set(false)
+            responderSocket.close()
+            responderThread.join(500L)
+        }
+    }
+
+    @Test
     fun handshakeMediaReceptionFilteringAndGracefulLeave() {
         val server = MockPublisherServer(publisherName = "Pixel 8", platform = "android")
         server.start()

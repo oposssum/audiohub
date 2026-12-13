@@ -5,6 +5,7 @@ import com.audiohub.protocol.DiscoveryMessage
 import com.audiohub.protocol.DiscoveryProtocolException
 import com.audiohub.protocol.ProtocolCodec
 import com.audiohub.protocol.ProtocolConstants
+import com.audiohub.service.NetworkUtils
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -27,9 +28,11 @@ data class DiscoveredPublisher(
 /**
  * Ping-Pong LAN Discovery client (`UDP 45801`).
  *
- * Binds an ephemeral local UDP socket (`0.0.0.0:0`) per scan, broadcasts a `DISCOVER` datagram
- * with a cryptographically random `nonce`, collects matching unicast `ANNOUNCE` replies, and
- * removes any Publisher that broadcasts `BYE` during the scan window.
+ * Binds an ephemeral local UDP socket to the active Wi-Fi/LAN IPv4 interface when available
+ * (avoiding cellular/VPN routing ambiguity on multi-homed devices), sends `DISCOVER` probes to
+ * both limited broadcast (`255.255.255.255`) and the directed subnet broadcast (e.g.
+ * `192.168.1.255`), collects matching unicast `ANNOUNCE` replies, and removes any Publisher that
+ * emits `BYE` during the scan window.
  */
 object LanDiscoveryClient {
     private const val TAG = "LanDiscoveryClient"
@@ -50,6 +53,7 @@ object LanDiscoveryClient {
         timeoutMs: Long = 800L,
         retries: Int = 2,
         bindHost: String = "0.0.0.0",
+        additionalBroadcastAddresses: List<String> = emptyList(),
     ): List<DiscoveredPublisher> {
         require(discoveryPort in 1..65535) { "Invalid discoveryPort: $discoveryPort" }
         require(timeoutMs >= 50L) { "timeoutMs must be >= 50" }
@@ -58,23 +62,33 @@ object LanDiscoveryClient {
         val found = LinkedHashMap<UUID, DiscoveredPublisher>()
         val removed = HashSet<UUID>()
 
+        val preferredLan = if (bindHost == "0.0.0.0" && broadcastAddress == "255.255.255.255") {
+            NetworkUtils.getPreferredLanInterface()
+        } else {
+            null
+        }
+
         var socket: DatagramSocket? = null
         try {
-            socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                broadcast = true
-                bind(InetSocketAddress(InetAddress.getByName(bindHost), 0))
-            }
+            socket = openBoundSocket(preferredLan?.localIpv4 ?: bindHost, bindHost)
 
             val discoverBytes = ProtocolCodec.encodeDiscovery(DiscoveryMessage.Discover(nonce = nonce))
-            val targetAddr = InetAddress.getByName(broadcastAddress)
+            val targetAddrs = buildTargetAddresses(
+                primaryBroadcast = broadcastAddress,
+                subnetBroadcast = preferredLan?.broadcastIpv4,
+                additionalBroadcasts = additionalBroadcastAddresses,
+            )
             val sendAttempts = retries.coerceAtLeast(1)
             val perSliceMs = (timeoutMs / sendAttempts).coerceAtLeast(40L)
 
             val recvBuf = ByteArray(ProtocolConstants.MAX_DISCOVERY_DATAGRAM + 64)
 
             for (attempt in 0 until sendAttempts) {
-                socket.send(DatagramPacket(discoverBytes, discoverBytes.size, targetAddr, discoveryPort))
+                for (targetAddr in targetAddrs) {
+                    runCatching {
+                        socket.send(DatagramPacket(discoverBytes, discoverBytes.size, targetAddr, discoveryPort))
+                    }
+                }
                 val sliceDeadline = System.currentTimeMillis() + perSliceMs
 
                 while (true) {
@@ -127,5 +141,43 @@ object LanDiscoveryClient {
         }
 
         return found.values.toList()
+    }
+
+    private fun openBoundSocket(preferredBindHost: String, fallbackBindHost: String): DatagramSocket {
+        if (preferredBindHost != fallbackBindHost) {
+            try {
+                return DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(InetAddress.getByName(preferredBindHost), 0))
+                }
+            } catch (_: Throwable) {
+                // Fall back to wildcard bindHost if binding to specific LAN IP fails
+            }
+        }
+        return DatagramSocket(null).apply {
+            reuseAddress = true
+            broadcast = true
+            bind(InetSocketAddress(InetAddress.getByName(fallbackBindHost), 0))
+        }
+    }
+
+    private fun buildTargetAddresses(
+        primaryBroadcast: String,
+        subnetBroadcast: String?,
+        additionalBroadcasts: List<String>,
+    ): List<InetAddress> {
+        val targets = mutableListOf<InetAddress>()
+        runCatching { InetAddress.getByName(primaryBroadcast) }.getOrNull()?.let { targets.add(it) }
+        if (!subnetBroadcast.isNullOrBlank() && subnetBroadcast != primaryBroadcast) {
+            runCatching { InetAddress.getByName(subnetBroadcast) }.getOrNull()?.let { targets.add(it) }
+        }
+        for (extra in additionalBroadcasts) {
+            val clean = extra.trim()
+            if (clean.isNotEmpty()) {
+                runCatching { InetAddress.getByName(clean) }.getOrNull()?.let { targets.add(it) }
+            }
+        }
+        return targets
     }
 }

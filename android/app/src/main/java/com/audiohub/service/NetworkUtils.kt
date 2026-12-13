@@ -5,9 +5,15 @@ import java.net.NetworkInterface
 import java.util.Collections
 
 /**
- * Network interface inspection helpers for selecting the active local Wi-Fi / LAN IPv4 address.
+ * Network interface inspection helpers for selecting the active local Wi-Fi / LAN IPv4 address
+ * and its directed subnet broadcast address.
  */
 object NetworkUtils {
+
+    data class LanInterfaceInfo(
+        val localIpv4: String,
+        val broadcastIpv4: String?,
+    )
 
     data class InterfaceAddressCandidate(
         val interfaceName: String,
@@ -16,6 +22,7 @@ object NetworkUtils {
         val isLoopback: Boolean,
         val isPointToPoint: Boolean,
         val isVirtual: Boolean,
+        val broadcastIpv4: String? = null,
     )
 
     /**
@@ -23,8 +30,24 @@ object NetworkUtils {
      * over cellular or VPN tunnels), or returns `"0.0.0.0"` if none is active.
      */
     fun getLocalWifiIpv4(): String {
+        return getPreferredLanInterface()?.localIpv4 ?: "0.0.0.0"
+    }
+
+    /**
+     * Resolves the preferred active LAN interface IPv4 address together with its directed subnet
+     * broadcast address (e.g. `192.168.1.255`), or `null` if no non-loopback IPv4 interface is up.
+     */
+    fun getPreferredLanInterface(): LanInterfaceInfo? {
         val candidates = enumerateIpv4Candidates()
-        return selectPreferredLanIpv4(candidates) ?: "0.0.0.0"
+        return selectPreferredLanInterface(candidates)
+    }
+
+    /**
+     * Resolves the directed IPv4 subnet broadcast address of the preferred active LAN interface,
+     * or `null` if unavailable.
+     */
+    fun getSubnetBroadcastIpv4(): String? {
+        return getPreferredLanInterface()?.broadcastIpv4
     }
 
     internal fun enumerateIpv4Candidates(): List<InterfaceAddressCandidate> {
@@ -36,9 +59,16 @@ object NetworkUtils {
             val isLoopback = runCatching { nif.isLoopback }.getOrDefault(false)
             val isP2p = runCatching { nif.isPointToPoint }.getOrDefault(false)
             val isVirtual = runCatching { nif.isVirtual }.getOrDefault(false)
-            for (addr in Collections.list(nif.inetAddresses)) {
+            val ifAddresses = runCatching { nif.interfaceAddresses }.getOrNull().orEmpty()
+            for (ifAddr in ifAddresses) {
+                val addr = ifAddr.address
                 if (addr is Inet4Address && !addr.isLoopbackAddress) {
                     val hostAddress = addr.hostAddress ?: continue
+                    val explicitBroadcast = (ifAddr.broadcast as? Inet4Address)
+                        ?.hostAddress
+                        ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+                    val resolvedBroadcast = explicitBroadcast
+                        ?: computeSubnetBroadcastIpv4(hostAddress, ifAddr.networkPrefixLength.toInt())
                     result.add(
                         InterfaceAddressCandidate(
                             interfaceName = nif.name ?: "",
@@ -47,6 +77,7 @@ object NetworkUtils {
                             isLoopback = isLoopback,
                             isPointToPoint = isP2p,
                             isVirtual = isVirtual,
+                            broadcastIpv4 = resolvedBroadcast,
                         ),
                     )
                 }
@@ -55,12 +86,48 @@ object NetworkUtils {
         return result
     }
 
-    internal fun selectPreferredLanIpv4(candidates: List<InterfaceAddressCandidate>): String? {
+    internal fun selectPreferredLanInterface(candidates: List<InterfaceAddressCandidate>): LanInterfaceInfo? {
         val active = candidates.filter { it.isUp && !it.isLoopback && it.ipv4 != "127.0.0.1" }
         if (active.isEmpty()) {
             return null
         }
-        return active.minByOrNull { scoreInterface(it) }?.ipv4
+        val best = active.minByOrNull { scoreInterface(it) } ?: return null
+        return LanInterfaceInfo(
+            localIpv4 = best.ipv4,
+            broadcastIpv4 = best.broadcastIpv4,
+        )
+    }
+
+    internal fun selectPreferredLanIpv4(candidates: List<InterfaceAddressCandidate>): String? {
+        return selectPreferredLanInterface(candidates)?.localIpv4
+    }
+
+    internal fun computeSubnetBroadcastIpv4(ipv4: String, prefixLength: Int): String? {
+        if (prefixLength !in 1..30) {
+            return null
+        }
+        val parts = ipv4.trim().split('.')
+        if (parts.size != 4) {
+            return null
+        }
+        var ipInt = 0
+        for (part in parts) {
+            if (part.isEmpty() || part.length > 3) {
+                return null
+            }
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) {
+                return null
+            }
+            ipInt = (ipInt shl 8) or octet
+        }
+        val mask = (-1) shl (32 - prefixLength)
+        val broadcastInt = ipInt or mask.inv()
+        val b0 = (broadcastInt ushr 24) and 0xFF
+        val b1 = (broadcastInt ushr 16) and 0xFF
+        val b2 = (broadcastInt ushr 8) and 0xFF
+        val b3 = broadcastInt and 0xFF
+        return "$b0.$b1.$b2.$b3"
     }
 
     private fun scoreInterface(candidate: InterfaceAddressCandidate): Int {

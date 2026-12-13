@@ -176,6 +176,45 @@ class PublisherEngineTest {
     }
 
     @Test
+    fun reconnectingListenerFromSameIp_evictsStaleSessionAndKeepsCountAtOne() {
+        val srv = startTestEngine(heartbeatIntervalMs = 150L, connectionTimeoutMs = 4_000L)
+
+        val firstClientId = UUID.randomUUID()
+        val (firstTcp, _) = connectListener(srv.tcpPort, clientId = firstClientId, deviceName = "WIN-1")
+        val firstInput = BufferedInputStream(firstTcp.getInputStream())
+        assertTrue(readControlLine(firstInput) is ControlMessage.JoinAccept)
+        assertEquals(1, srv.status().listenersCount)
+
+        // First listener stops sending HEARTBEAT without closing TCP socket -> becomes stale (> 1.5x heartbeat)
+        Thread.sleep(320L)
+
+        // Same host reconnects with a new clientId -> stale session from same peerIp must be evicted immediately
+        val secondClientId = UUID.randomUUID()
+        val (secondTcp, _) = connectListener(srv.tcpPort, clientId = secondClientId, deviceName = "WIN-1")
+        val secondInput = BufferedInputStream(secondTcp.getInputStream())
+        assertTrue(readControlLine(secondInput) is ControlMessage.JoinAccept)
+
+        val currentStatus = srv.status()
+        assertEquals(1, currentStatus.listenersCount)
+        assertEquals(secondClientId.toString(), currentStatus.listeners.single().clientId)
+    }
+
+    @Test
+    fun twoConcurrentHealthyListenersFromSameIp_areBothPreserved() {
+        val srv = startTestEngine(heartbeatIntervalMs = 2_000L, connectionTimeoutMs = 6_000L)
+
+        val firstClientId = UUID.randomUUID()
+        val (firstTcp, _) = connectListener(srv.tcpPort, clientId = firstClientId, deviceName = "WIN-INSTANCE-1")
+        assertTrue(readControlLine(BufferedInputStream(firstTcp.getInputStream())) is ControlMessage.JoinAccept)
+
+        val secondClientId = UUID.randomUUID()
+        val (secondTcp, _) = connectListener(srv.tcpPort, clientId = secondClientId, deviceName = "WIN-INSTANCE-2")
+        assertTrue(readControlLine(BufferedInputStream(secondTcp.getInputStream())) is ControlMessage.JoinAccept)
+
+        assertEquals(2, srv.status().listenersCount)
+    }
+
+    @Test
     fun stop_broadcastsStreamStopToAllListenersAndSendsByeDatagram() {
         val byeObserver = DatagramSocket(InetSocketAddress("127.0.0.1", 0)).apply {
             soTimeout = 2_000

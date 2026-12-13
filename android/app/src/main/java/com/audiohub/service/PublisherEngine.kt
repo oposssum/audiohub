@@ -71,8 +71,8 @@ data class PublisherStatus(
  * Pure-JVM network core for the Android AudioHub Publisher.
  *
  * Manages:
- * - TCP control server (`45800`) with per-client reader threads (`soTimeout = 6000 ms`) and
- *   periodic `HEARTBEAT` transmissions (`2000 ms`).
+ * - TCP control server (`45800`) with per-client reader threads (`soTimeout = 6000 ms`),
+ *   periodic `HEARTBEAT` transmissions (`2000 ms`), and active stale-session reaping.
  * - Bounded frame queue (`ArrayBlockingQueue`) decoupling real-time `AudioRecord` capture from
  *   blocking network I/O via a dedicated UDP media sender thread.
  * - Ping-Pong LAN discovery responder on UDP `45801` (`DISCOVER` -> unicast `ANNOUNCE`, and
@@ -182,7 +182,12 @@ class PublisherEngine(
 
     fun status(): PublisherStatus {
         val now = System.currentTimeMillis()
-        val listenerList = sessions.values.map { s ->
+        reapStaleSessions(now)
+        val listenerList = sessions.keys.mapNotNull { key ->
+            val s = sessions[key] ?: return@mapNotNull null
+            if (s.closed.get()) {
+                return@mapNotNull null
+            }
             ConnectedListenerInfo(
                 clientId = s.clientId,
                 peerIp = s.peerIp,
@@ -346,10 +351,16 @@ class PublisherEngine(
         if (departingStreamId != null && currentMediaSock != null && !currentMediaSock.isClosed) {
             val targetByePort = byeBroadcastPortOverride ?: configuredDiscoveryPort
             if (targetByePort > 0) {
-                runCatching {
-                    val byeBytes = ProtocolCodec.encodeDiscovery(DiscoveryMessage.Bye(streamId = departingStreamId))
-                    val targetAddr = InetAddress.getByName(broadcastAddress)
-                    currentMediaSock.send(DatagramPacket(byeBytes, byeBytes.size, targetAddr, targetByePort))
+                val byeBytes = ProtocolCodec.encodeDiscovery(DiscoveryMessage.Bye(streamId = departingStreamId))
+                val targets = linkedSetOf(broadcastAddress)
+                if (broadcastAddress == "255.255.255.255") {
+                    NetworkUtils.getSubnetBroadcastIpv4()?.let { targets.add(it) }
+                }
+                for (targetHost in targets) {
+                    runCatching {
+                        val targetAddr = InetAddress.getByName(targetHost)
+                        currentMediaSock.send(DatagramPacket(byeBytes, byeBytes.size, targetAddr, targetByePort))
+                    }
                 }
             }
         }
@@ -464,10 +475,29 @@ class PublisherEngine(
                 return
             }
 
-            var evicted: ClientSession? = null
+            reapStaleSessions(now)
+
+            val evictedSessions = mutableListOf<ClientSession>()
             var rejected = false
+            val staleHeartbeatThresholdMs = maxOf((heartbeatIntervalMs * 3L) / 2L, 250L)
+
             synchronized(stateLock) {
-                evicted = sessions.remove(clientIdStr)
+                sessions.remove(clientIdStr)?.let { evictedSessions.add(it) }
+
+                for (key in sessions.keys.toList()) {
+                    val existing = sessions[key] ?: continue
+                    val isExpired = existing.closed.get() || (now - existing.lastSeenMs) > connectionTimeoutMs
+                    val isStaleSamePeer = existing.peerIp == peerIp && (
+                        existing.udpPort == udpPort ||
+                            (now - existing.lastSeenMs) > staleHeartbeatThresholdMs
+                        )
+                    if (isExpired || isStaleSamePeer) {
+                        if (sessions.remove(key, existing)) {
+                            evictedSessions.add(existing)
+                        }
+                    }
+                }
+
                 if (sessions.size >= maxListeners) {
                     rejected = true
                 } else {
@@ -487,7 +517,7 @@ class PublisherEngine(
                 }
             }
 
-            evicted?.let { closeSessionSocket(it) }
+            evictedSessions.forEach { closeSessionSocket(it) }
 
             if (rejected || session == null) {
                 writeRawControl(
@@ -580,8 +610,19 @@ class PublisherEngine(
             if (!running.get() || session.closed.get()) {
                 break
             }
+            val now = System.currentTimeMillis()
+            if ((now - session.lastSeenMs) > connectionTimeoutMs) {
+                closeSessionSocket(session)
+                if (sessions.remove(session.clientId, session)) {
+                    emitStatus()
+                }
+                break
+            }
             val hbWire = ProtocolCodec.encodeControl(ControlMessage.Heartbeat(counter = counter))
             if (!sendControlBytes(session, hbWire)) {
+                if (sessions.remove(session.clientId, session)) {
+                    emitStatus()
+                }
                 break
             }
             counter++
@@ -615,6 +656,8 @@ class PublisherEngine(
                 continue
             }
 
+            reapStaleSessions()
+
             try {
                 val announce = DiscoveryMessage.Announce(
                     nonce = msg.nonce,
@@ -646,6 +689,8 @@ class PublisherEngine(
                 continue
             }
             val currentStreamId = activeStreamId ?: continue
+
+            reapStaleSessions()
 
             val seq = sequenceCounter.getAndUpdate { prev -> (prev + 1L) and ProtocolConstants.MAX_UINT32 }
             val ts = timestampSamples
@@ -683,6 +728,21 @@ class PublisherEngine(
                 bytesSent.addAndGet(sentCount * frame.size.toLong())
             }
         }
+    }
+
+    private fun reapStaleSessions(nowMs: Long = System.currentTimeMillis()): Boolean {
+        var removedAny = false
+        for (key in sessions.keys.toList()) {
+            val session = sessions[key] ?: continue
+            val expired = session.closed.get() || (nowMs - session.lastSeenMs) > connectionTimeoutMs
+            if (expired) {
+                closeSessionSocket(session)
+                if (sessions.remove(key, session)) {
+                    removedAny = true
+                }
+            }
+        }
+        return removedAny
     }
 
     private fun readBoundedLine(input: InputStream): String? {

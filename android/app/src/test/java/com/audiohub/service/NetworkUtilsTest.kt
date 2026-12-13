@@ -1,6 +1,7 @@
 package com.audiohub.service
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -84,5 +85,34 @@ class NetworkUtilsTest {
         )
 
         assertNull(NetworkUtils.selectPreferredLanIpv4(candidates))
+    }
+
+    @Test
+    fun computeSubnetBroadcastIpv4_calculatesDirectedBroadcastFromIpv4AndPrefix() {
+        assertEquals("192.168.1.255", NetworkUtils.computeSubnetBroadcastIpv4("192.168.1.42", 24))
+        assertEquals("10.0.255.255", NetworkUtils.computeSubnetBroadcastIpv4("10.0.12.5", 16))
+        assertEquals("172.16.31.255", NetworkUtils.computeSubnetBroadcastIpv4("172.16.16.9", 20))
+        assertNull(NetworkUtils.computeSubnetBroadcastIpv4("192.168.1.42", 32))
+        assertNull(NetworkUtils.computeSubnetBroadcastIpv4("invalid-ip", 24))
+    }
+
+    @Test
+    fun selectPreferredLanInterface_returnsLocalIpv4AndSubnetBroadcast() {
+        val candidates = listOf(
+            NetworkUtils.InterfaceAddressCandidate(
+                interfaceName = "wlan0",
+                ipv4 = "192.168.50.101",
+                isUp = true,
+                isLoopback = false,
+                isPointToPoint = false,
+                isVirtual = false,
+                broadcastIpv4 = "192.168.50.255",
+            ),
+        )
+
+        val selected = NetworkUtils.selectPreferredLanInterface(candidates)
+        assertNotNull(selected)
+        assertEquals("192.168.50.101", selected?.localIpv4)
+        assertEquals("192.168.50.255", selected?.broadcastIpv4)
     }
 }

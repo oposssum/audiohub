@@ -15,8 +15,10 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import com.audiohub.logging.AppLog
 import com.audiohub.protocol.ProtocolConstants
 import java.util.concurrent.CopyOnWriteArraySet
@@ -25,6 +27,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Android Foreground Service (`mediaProjection`) capturing device playback audio non-destructively
  * (`48 kHz`, `stereo`, `16-bit s16le`, `5 ms` = `960` bytes) and broadcasting it via [PublisherEngine].
+ *
+ * Holds a [WifiManager.MulticastLock] while broadcasting so the Wi-Fi driver delivers incoming
+ * UDP broadcast `DISCOVER` probes on port `45801`, as well as a partial CPU wake lock and
+ * low-latency Wi-Fi lock so heartbeat/timeout supervision stays responsive with the screen off.
  */
 class AudioCaptureService : Service() {
 
@@ -40,6 +46,9 @@ class AudioCaptureService : Service() {
 
         private const val NOTIFICATION_CHANNEL_ID = "audiohub_publisher_channel"
         private const val NOTIFICATION_ID = 4580
+        private const val WAKE_LOCK_TAG = "AudioHub:PublisherWakeLock"
+        private const val WIFI_LOCK_TAG = "AudioHub:PublisherWifiLock"
+        private const val MULTICAST_LOCK_TAG = "AudioHub:DiscoveryMulticastLock"
 
         @Volatile
         private var currentStatus: PublisherStatus = PublisherStatus(
@@ -109,6 +118,9 @@ class AudioCaptureService : Service() {
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private var publisherEngine: PublisherEngine? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -165,6 +177,8 @@ class AudioCaptureService : Service() {
         }
 
         try {
+            acquireSystemLocks()
+
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
                 ?: throw IllegalStateException("MediaProjectionManager returned null projection")
@@ -313,6 +327,86 @@ class AudioCaptureService : Service() {
         if (projection != null) {
             runCatching { projection.unregisterCallback(projectionCallback) }
             runCatching { projection.stop() }
+        }
+
+        releaseSystemLocks()
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireSystemLocks() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }.onFailure {
+            AppLog.w(TAG, "Failed to acquire PARTIAL_WAKE_LOCK: ${it.message}")
+        }
+
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiManager != null) {
+            runCatching {
+                if (wifiLock == null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wifiManager.createWifiLock(mode, WIFI_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            }.onFailure {
+                AppLog.w(TAG, "Failed to acquire WifiLock: ${it.message}")
+            }
+
+            runCatching {
+                if (multicastLock == null) {
+                    multicastLock = wifiManager.createMulticastLock(MULTICAST_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            }.onFailure {
+                AppLog.w(TAG, "Failed to acquire MulticastLock: ${it.message}")
+            }
+        }
+    }
+
+    private fun releaseSystemLocks() {
+        val mLock = multicastLock
+        multicastLock = null
+        if (mLock != null) {
+            runCatching {
+                if (mLock.isHeld) {
+                    mLock.release()
+                }
+            }
+        }
+
+        val wLock = wifiLock
+        wifiLock = null
+        if (wLock != null) {
+            runCatching {
+                if (wLock.isHeld) {
+                    wLock.release()
+                }
+            }
+        }
+
+        val pLock = wakeLock
+        wakeLock = null
+        if (pLock != null) {
+            runCatching {
+                if (pLock.isHeld) {
+                    pLock.release()
+                }
+            }
         }
     }
 
