@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import ipaddress
 import math
 import socket
+import struct
+import sys
 import threading
 import time
 import uuid
@@ -103,23 +107,114 @@ class _ClientSession:
     write_lock: asyncio.Lock
 
 
+def _enumerate_lan_ipv4_targets() -> list[tuple[str, str]]:
+    """Return active non-loopback (local_ip, directed_broadcast_ip) pairs ordered by LAN priority."""
+    candidates: list[tuple[int, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _priority(addr: ipaddress.IPv4Address) -> int:
+        # Prefer standard 192.168.0.0/16 and 10.0.0.0/8 physical LANs over 172.16.0.0/12 WSL2/Hyper-V switches
+        if addr in ipaddress.IPv4Network("192.168.0.0/16"):
+            return 0
+        if addr in ipaddress.IPv4Network("10.0.0.0/8"):
+            return 1
+        if addr in ipaddress.IPv4Network("172.16.0.0/12"):
+            return 2
+        return 3
+
+    if sys.platform == "win32":
+        with contextlib.suppress(Exception):
+            iphlpapi = ctypes.WinDLL("iphlpapi")
+
+            class _MibIpAddrRow(ctypes.Structure):
+                _fields_ = [
+                    ("dwAddr", ctypes.c_uint32),
+                    ("dwIndex", ctypes.c_uint32),
+                    ("dwMask", ctypes.c_uint32),
+                    ("dwBCastAddr", ctypes.c_uint32),
+                    ("dwReasmSize", ctypes.c_uint32),
+                    ("unused1", ctypes.c_uint16),
+                    ("wType", ctypes.c_uint16),
+                ]
+
+            size = ctypes.c_ulong(0)
+            # ERROR_INSUFFICIENT_BUFFER = 122
+            if iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False) == 122 and size.value > 0:
+                buf = ctypes.create_string_buffer(size.value)
+                if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) == 0:
+                    num_entries = struct.unpack_from("<I", buf.raw, 0)[0]
+                    row_size = ctypes.sizeof(_MibIpAddrRow)
+                    for idx in range(num_entries):
+                        offset = 4 + idx * row_size
+                        if offset + row_size > len(buf.raw):
+                            break
+                        row = _MibIpAddrRow.from_buffer_copy(buf.raw, offset)
+                        # Skip disconnected (0x0008) or deleted (0x0080) addresses
+                        if row.wType & 0x0088:
+                            continue
+                        ip_str = socket.inet_ntoa(struct.pack("<I", row.dwAddr))
+                        mask_str = socket.inet_ntoa(struct.pack("<I", row.dwMask))
+                        try:
+                            iface = ipaddress.IPv4Interface(f"{ip_str}/{mask_str}")
+                        except ValueError:
+                            continue
+                        if (
+                            iface.ip.is_loopback
+                            or iface.ip.is_link_local
+                            or iface.ip.is_multicast
+                            or iface.ip.is_unspecified
+                            or iface.network.prefixlen >= 31
+                        ):
+                            continue
+                        bcast_str = str(iface.network.broadcast_address)
+                        pair = (ip_str, bcast_str)
+                        if pair not in seen:
+                            seen.add(pair)
+                            candidates.append((_priority(iface.ip), ip_str, bcast_str))
+
+    if not candidates:
+        with contextlib.suppress(OSError):
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip_str = str(info[4][0])
+                addr = ipaddress.IPv4Address(ip_str)
+                if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+                    continue
+                pair = (ip_str, "255.255.255.255")
+                if pair not in seen:
+                    seen.add(pair)
+                    candidates.append((_priority(addr), ip_str, "255.255.255.255"))
+
+    candidates.sort(key=lambda item: item[0])
+    return [(ip_str, bcast_str) for _, ip_str, bcast_str in candidates]
+
+
 def get_local_lan_ip() -> str:
     """Best-effort detection of the primary local IPv4 address for UI display."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("10.255.255.255", 1))
-        ip = sock.getsockname()[0]
-        if isinstance(ip, str) and ip and not ip.startswith("127."):
-            return ip
-    except OSError:
-        pass
-    finally:
-        sock.close()
+    lan_targets = _enumerate_lan_ipv4_targets()
+    if lan_targets:
+        return lan_targets[0][0]
+
+    for probe_target in ("192.168.255.255", "10.255.255.255"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((probe_target, 1))
+            ip = sock.getsockname()[0]
+            if (
+                isinstance(ip, str)
+                and ip
+                and not ip.startswith("127.")
+                and not ip.startswith("169.254.")
+            ):
+                return ip
+        except OSError:
+            pass
+        finally:
+            sock.close()
 
     try:
         hostname_ips = socket.gethostbyname_ex(socket.gethostname())[2]
         for ip in hostname_ips:
-            if not ip.startswith("127."):
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
                 return ip
     except OSError:
         pass
@@ -431,6 +526,20 @@ class PublisherServer:
                 bye_wire = encode_discovery(make_bye(active_stream_id))
                 with contextlib.suppress(OSError):
                     media_sock.sendto(bye_wire, (self._broadcast_address, bye_port))
+
+                if self._broadcast_address == "255.255.255.255":
+                    for local_ip, bcast_ip in _enumerate_lan_ipv4_targets():
+                        nic_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        try:
+                            nic_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                            nic_sock.bind((local_ip, 0))
+                            if bcast_ip != "255.255.255.255":
+                                nic_sock.sendto(bye_wire, (bcast_ip, bye_port))
+                            nic_sock.sendto(bye_wire, ("255.255.255.255", bye_port))
+                        except OSError:
+                            pass
+                        finally:
+                            nic_sock.close()
 
         if discovery_transport is not None:
             discovery_transport.close()

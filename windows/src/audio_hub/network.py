@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import ipaddress
 import socket
+import struct
+import sys
 import threading
 import uuid
 from collections.abc import Callable
@@ -68,6 +72,14 @@ class DiscoveredPublisher:
 
 
 @dataclass(frozen=True, slots=True)
+class LanBroadcastTarget:
+    """Active local IPv4 interface address paired with its directed subnet broadcast address."""
+
+    local_ip: str
+    broadcast_ip: str
+
+
+@dataclass(frozen=True, slots=True)
 class ListenerStatus:
     """Thread-safe status snapshot for UI polling and diagnostics."""
 
@@ -82,6 +94,76 @@ class ListenerStatus:
     invalid_packets: int
     reconnect_attempts: int
     last_error: str
+
+
+def get_lan_broadcast_targets() -> list[LanBroadcastTarget]:
+    """Enumerate active non-loopback IPv4 interfaces and their directed broadcast addresses."""
+    targets: list[LanBroadcastTarget] = []
+    seen: set[tuple[str, str]] = set()
+
+    if sys.platform == "win32":
+        with contextlib.suppress(Exception):
+            iphlpapi = ctypes.WinDLL("iphlpapi")
+
+            class _MibIpAddrRow(ctypes.Structure):
+                _fields_ = [
+                    ("dwAddr", ctypes.c_uint32),
+                    ("dwIndex", ctypes.c_uint32),
+                    ("dwMask", ctypes.c_uint32),
+                    ("dwBCastAddr", ctypes.c_uint32),
+                    ("dwReasmSize", ctypes.c_uint32),
+                    ("unused1", ctypes.c_uint16),
+                    ("wType", ctypes.c_uint16),
+                ]
+
+            size = ctypes.c_ulong(0)
+            # ERROR_INSUFFICIENT_BUFFER = 122
+            if iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False) == 122 and size.value > 0:
+                buf = ctypes.create_string_buffer(size.value)
+                if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) == 0:
+                    num_entries = struct.unpack_from("<I", buf.raw, 0)[0]
+                    row_size = ctypes.sizeof(_MibIpAddrRow)
+                    for idx in range(num_entries):
+                        offset = 4 + idx * row_size
+                        if offset + row_size > len(buf.raw):
+                            break
+                        row = _MibIpAddrRow.from_buffer_copy(buf.raw, offset)
+                        # Skip disconnected (0x0008) or deleted (0x0080) addresses
+                        if row.wType & 0x0088:
+                            continue
+                        ip_str = socket.inet_ntoa(struct.pack("<I", row.dwAddr))
+                        mask_str = socket.inet_ntoa(struct.pack("<I", row.dwMask))
+                        try:
+                            iface = ipaddress.IPv4Interface(f"{ip_str}/{mask_str}")
+                        except ValueError:
+                            continue
+                        if (
+                            iface.ip.is_loopback
+                            or iface.ip.is_link_local
+                            or iface.ip.is_multicast
+                            or iface.ip.is_unspecified
+                            or iface.network.prefixlen >= 31
+                        ):
+                            continue
+                        bcast_str = str(iface.network.broadcast_address)
+                        pair = (ip_str, bcast_str)
+                        if pair not in seen:
+                            seen.add(pair)
+                            targets.append(LanBroadcastTarget(local_ip=ip_str, broadcast_ip=bcast_str))
+
+    if not targets:
+        with contextlib.suppress(OSError):
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip_str = str(info[4][0])
+                addr = ipaddress.IPv4Address(ip_str)
+                if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+                    continue
+                pair = (ip_str, "255.255.255.255")
+                if pair not in seen:
+                    seen.add(pair)
+                    targets.append(LanBroadcastTarget(local_ip=ip_str, broadcast_ip="255.255.255.255"))
+
+    return targets
 
 
 class _DiscoveryDatagramProtocol(asyncio.DatagramProtocol):
@@ -120,7 +202,7 @@ async def discover_publishers(
     discovery_port: int = DISCOVERY_PORT,
     timeout_sec: float = 0.75,
 ) -> list[DiscoveredPublisher]:
-    """Broadcast a Ping-Pong DISCOVER probe from an ephemeral UDP port and collect ANNOUNCEs."""
+    """Broadcast Ping-Pong DISCOVER probes across active LAN interfaces and collect ANNOUNCEs."""
     if timeout_sec <= 0.0:
         raise ValueError("timeout_sec must be positive")
 
@@ -128,18 +210,49 @@ async def discover_publishers(
     probe = encode_discovery(make_discover(nonce=nonce))
     loop = asyncio.get_running_loop()
 
-    transport: asyncio.DatagramTransport | None = None
     protocol = _DiscoveryDatagramProtocol(nonce)
+    endpoints: list[tuple[asyncio.DatagramTransport, tuple[str, ...]]] = []
     try:
-        transport, _ = await loop.create_datagram_endpoint(
+        # Always open a default wildcard endpoint so explicit/loopback targets and OS routing work
+        default_transport, _ = await loop.create_datagram_endpoint(
             lambda: protocol,
             local_addr=("0.0.0.0", 0),
             allow_broadcast=True,
         )
-        transport.sendto(probe, (broadcast_address, discovery_port))
-        await asyncio.sleep(timeout_sec)
+        endpoints.append((default_transport, (broadcast_address,)))
+
+        # On Windows with virtual adapters (WSL2/Hyper-V/VPN), bind per-NIC sockets for directed broadcasts
+        if broadcast_address == "255.255.255.255":
+            for target in get_lan_broadcast_targets():
+                with contextlib.suppress(OSError):
+                    nic_transport, _ = await loop.create_datagram_endpoint(
+                        lambda: protocol,
+                        local_addr=(target.local_ip, 0),
+                        allow_broadcast=True,
+                    )
+                    destinations = (
+                        (target.broadcast_ip, "255.255.255.255")
+                        if target.broadcast_ip != "255.255.255.255"
+                        else ("255.255.255.255",)
+                    )
+                    endpoints.append((nic_transport, destinations))
+
+        def _send_all_probes() -> None:
+            for transport, destinations in endpoints:
+                for dst_ip in destinations:
+                    with contextlib.suppress(OSError):
+                        transport.sendto(probe, (dst_ip, discovery_port))
+
+        _send_all_probes()
+        if timeout_sec >= 0.2:
+            half_wait = timeout_sec * 0.5
+            await asyncio.sleep(half_wait)
+            _send_all_probes()
+            await asyncio.sleep(timeout_sec - half_wait)
+        else:
+            await asyncio.sleep(timeout_sec)
     finally:
-        if transport is not None:
+        for transport, _ in endpoints:
             transport.close()
 
     return list(protocol.publishers.values())
