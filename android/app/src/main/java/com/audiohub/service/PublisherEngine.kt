@@ -18,11 +18,13 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
@@ -71,8 +73,8 @@ data class PublisherStatus(
  * Pure-JVM network core for the Android AudioHub Publisher.
  *
  * Manages:
- * - TCP control server (`45800`) with per-client reader threads (`soTimeout = 6000 ms`),
- *   periodic `HEARTBEAT` transmissions (`2000 ms`), and active stale-session reaping.
+ * - TCP control server (`45800`) with per-client reader threads (`soTimeout = 6000 ms`) and
+ *   periodic `HEARTBEAT` transmissions (`2000 ms`).
  * - Bounded frame queue (`ArrayBlockingQueue`) decoupling real-time `AudioRecord` capture from
  *   blocking network I/O via a dedicated UDP media sender thread.
  * - Ping-Pong LAN discovery responder on UDP `45801` (`DISCOVER` -> unicast `ANNOUNCE`, and
@@ -182,10 +184,9 @@ class PublisherEngine(
 
     fun status(): PublisherStatus {
         val now = System.currentTimeMillis()
-        reapStaleSessions(now)
         val listenerList = sessions.keys.mapNotNull { key ->
             val s = sessions[key] ?: return@mapNotNull null
-            if (s.closed.get()) {
+            if (s.closed.get() || (now - s.lastSeenMs) > connectionTimeoutMs) {
                 return@mapNotNull null
             }
             ConnectedListenerInfo(
@@ -352,13 +353,8 @@ class PublisherEngine(
             val targetByePort = byeBroadcastPortOverride ?: configuredDiscoveryPort
             if (targetByePort > 0) {
                 val byeBytes = ProtocolCodec.encodeDiscovery(DiscoveryMessage.Bye(streamId = departingStreamId))
-                val targets = linkedSetOf(broadcastAddress)
-                if (broadcastAddress == "255.255.255.255") {
-                    NetworkUtils.getSubnetBroadcastIpv4()?.let { targets.add(it) }
-                }
-                for (targetHost in targets) {
+                for (targetAddr in resolveByeTargets()) {
                     runCatching {
-                        val targetAddr = InetAddress.getByName(targetHost)
                         currentMediaSock.send(DatagramPacket(byeBytes, byeBytes.size, targetAddr, targetByePort))
                     }
                 }
@@ -475,23 +471,17 @@ class PublisherEngine(
                 return
             }
 
-            reapStaleSessions(now)
-
             val evictedSessions = mutableListOf<ClientSession>()
             var rejected = false
-            val staleHeartbeatThresholdMs = maxOf((heartbeatIntervalMs * 3L) / 2L, 250L)
-
+            val stalePeerThresholdMs = (heartbeatIntervalMs * 3L) / 2L
             synchronized(stateLock) {
+                reapStaleSessions(now)
                 sessions.remove(clientIdStr)?.let { evictedSessions.add(it) }
 
+                // Evict stale prior session from the same peer IP (e.g., rapid reconnect after Wi-Fi blip)
                 for (key in sessions.keys.toList()) {
                     val existing = sessions[key] ?: continue
-                    val isExpired = existing.closed.get() || (now - existing.lastSeenMs) > connectionTimeoutMs
-                    val isStaleSamePeer = existing.peerIp == peerIp && (
-                        existing.udpPort == udpPort ||
-                            (now - existing.lastSeenMs) > staleHeartbeatThresholdMs
-                        )
-                    if (isExpired || isStaleSamePeer) {
+                    if (existing.peerIp == peerIp && (now - existing.lastSeenMs) > stalePeerThresholdMs) {
                         if (sessions.remove(key, existing)) {
                             evictedSessions.add(existing)
                         }
@@ -517,9 +507,14 @@ class PublisherEngine(
                 }
             }
 
-            evictedSessions.forEach { closeSessionSocket(it) }
+            for (evicted in evictedSessions) {
+                closeSessionSocket(evicted)
+            }
 
             if (rejected || session == null) {
+                if (evictedSessions.isNotEmpty()) {
+                    emitStatus()
+                }
                 writeRawControl(
                     output,
                     ControlMessage.JoinReject(
@@ -610,19 +605,8 @@ class PublisherEngine(
             if (!running.get() || session.closed.get()) {
                 break
             }
-            val now = System.currentTimeMillis()
-            if ((now - session.lastSeenMs) > connectionTimeoutMs) {
-                closeSessionSocket(session)
-                if (sessions.remove(session.clientId, session)) {
-                    emitStatus()
-                }
-                break
-            }
             val hbWire = ProtocolCodec.encodeControl(ControlMessage.Heartbeat(counter = counter))
             if (!sendControlBytes(session, hbWire)) {
-                if (sessions.remove(session.clientId, session)) {
-                    emitStatus()
-                }
                 break
             }
             counter++
@@ -656,16 +640,19 @@ class PublisherEngine(
                 continue
             }
 
-            reapStaleSessions()
-
             try {
+                val now = System.currentTimeMillis()
+                val liveListeners = sessions.keys.count { key ->
+                    val s = sessions[key]
+                    s != null && !s.closed.get() && (now - s.lastSeenMs) <= connectionTimeoutMs
+                }
                 val announce = DiscoveryMessage.Announce(
                     nonce = msg.nonce,
                     streamId = currentStreamId,
                     publisherName = currentPublisherName,
                     platform = "android",
                     tcpPort = boundTcpPort,
-                    listeners = sessions.size,
+                    listeners = liveListeners,
                     maxListeners = maxListeners,
                 )
                 val wire = ProtocolCodec.encodeDiscovery(announce)
@@ -679,6 +666,10 @@ class PublisherEngine(
 
     private fun runMediaSenderLoop(udpMediaSock: DatagramSocket) {
         while (running.get() && !udpMediaSock.isClosed) {
+            if (reapStaleSessions()) {
+                emitStatus()
+            }
+
             val frame = try {
                 frameQueue.poll(50L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
@@ -689,8 +680,6 @@ class PublisherEngine(
                 continue
             }
             val currentStreamId = activeStreamId ?: continue
-
-            reapStaleSessions()
 
             val seq = sequenceCounter.getAndUpdate { prev -> (prev + 1L) and ProtocolConstants.MAX_UINT32 }
             val ts = timestampSamples
@@ -730,19 +719,39 @@ class PublisherEngine(
         }
     }
 
-    private fun reapStaleSessions(nowMs: Long = System.currentTimeMillis()): Boolean {
-        var removedAny = false
+    private fun reapStaleSessions(now: Long = System.currentTimeMillis()): Boolean {
+        var anyRemoved = false
         for (key in sessions.keys.toList()) {
             val session = sessions[key] ?: continue
-            val expired = session.closed.get() || (nowMs - session.lastSeenMs) > connectionTimeoutMs
-            if (expired) {
-                closeSessionSocket(session)
+            if (session.closed.get() || (now - session.lastSeenMs) > connectionTimeoutMs) {
                 if (sessions.remove(key, session)) {
-                    removedAny = true
+                    closeSessionSocket(session)
+                    anyRemoved = true
                 }
             }
         }
-        return removedAny
+        return anyRemoved
+    }
+
+    private fun resolveByeTargets(): List<InetAddress> {
+        val targets = LinkedHashSet<InetAddress>()
+        runCatching { InetAddress.getByName(broadcastAddress) }.getOrNull()?.let { targets.add(it) }
+        if (broadcastAddress == "255.255.255.255") {
+            val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull()
+            if (interfaces != null) {
+                for (nif in Collections.list(interfaces)) {
+                    val isUp = runCatching { nif.isUp }.getOrDefault(false)
+                    val isLoopback = runCatching { nif.isLoopback }.getOrDefault(false)
+                    if (!isUp || isLoopback) {
+                        continue
+                    }
+                    for (ifaceAddr in nif.interfaceAddresses) {
+                        ifaceAddr.broadcast?.let { targets.add(it) }
+                    }
+                }
+            }
+        }
+        return targets.toList()
     }
 
     private fun readBoundedLine(input: InputStream): String? {

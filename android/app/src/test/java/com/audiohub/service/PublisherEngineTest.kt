@@ -22,6 +22,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class PublisherEngineTest {
 
@@ -173,6 +174,39 @@ class PublisherEngineTest {
         // Client does not send HEARTBEAT -> Publisher must reap slot after connectionTimeoutMs
         waitUntil(timeoutMs = 2_000) { srv.status().listenersCount == 0 }
         assertEquals(0, srv.status().listenersCount)
+    }
+
+    @Test
+    fun silentListenerTimeoutWhileStreaming_notifiesStatusCallbackWithZeroListeners() {
+        val latestCallbackStatus = AtomicReference<PublisherStatus?>(null)
+        val instance = PublisherEngine(
+            publisherName = "Pixel 7",
+            bindHost = "127.0.0.1",
+            tcpPort = 0,
+            discoveryPort = 0,
+            broadcastAddress = "127.0.0.1",
+            heartbeatIntervalMs = 100L,
+            connectionTimeoutMs = 250L,
+            onStatusChanged = { snapshot -> latestCallbackStatus.set(snapshot) },
+        )
+        instance.start()
+        engine = instance
+
+        val (tcp, _) = connectListener(instance.tcpPort)
+        val input = BufferedInputStream(tcp.getInputStream())
+        assertTrue(readControlLine(input) is ControlMessage.JoinAccept)
+        waitUntil(timeoutMs = 1_000) { latestCallbackStatus.get()?.listenersCount == 1 }
+
+        // Simulate Wi-Fi drop (no TCP FIN, no HEARTBEAT) while media frames keep arriving
+        val frame = ByteArray(ProtocolConstants.PAYLOAD_BYTES)
+        repeat(45) {
+            instance.enqueueFrame(frame)
+            Thread.sleep(10L)
+        }
+
+        // Status callback used by AudioCaptureService notification & UI must report 0 listeners
+        waitUntil(timeoutMs = 1_500) { latestCallbackStatus.get()?.listenersCount == 0 }
+        assertEquals(0, latestCallbackStatus.get()?.listenersCount)
     }
 
     @Test
