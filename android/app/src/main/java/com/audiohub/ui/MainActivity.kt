@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -26,6 +27,7 @@ import android.widget.TextView
 import com.audiohub.R
 import com.audiohub.listener.AudioTrackPlayer
 import com.audiohub.listener.BufferProfile
+import com.audiohub.listener.DiscoveredPublisher
 import com.audiohub.listener.JitterBuffer
 import com.audiohub.listener.JitterBufferStats
 import com.audiohub.listener.LanDiscoveryClient
@@ -133,7 +135,7 @@ class MainActivity : Activity() {
             settingsStore = settingsStore,
             listenerGateway = adapter,
             broadcastGateway = broadcastGateway,
-            discoveryGateway = DiscoveryGateway { LanDiscoveryClient.discover() },
+            discoveryGateway = DiscoveryGateway { discoverWithMulticastLock() },
         )
         viewModel = vm
 
@@ -165,6 +167,26 @@ class MainActivity : Activity() {
             runtimeAdapter?.shutdown()
         }
         super.onDestroy()
+    }
+
+    private fun discoverWithMulticastLock(): List<DiscoveredPublisher> {
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val lock = runCatching {
+            wifiManager?.createMulticastLock("AudioHubDiscoveryLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
+        return try {
+            LanDiscoveryClient.discover()
+        } finally {
+            runCatching {
+                if (lock != null && lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
     }
 
     private fun bindViews() {

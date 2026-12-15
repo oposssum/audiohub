@@ -36,6 +36,9 @@ data class DiscoveredPublisher(
  */
 object LanDiscoveryClient {
     private const val TAG = "LanDiscoveryClient"
+    const val DEFAULT_DISCOVERY_TIMEOUT_MS = 1_500L
+    const val DEFAULT_DISCOVERY_RETRIES = 3
+
     private val secureRandom = SecureRandom()
 
     fun generateNonce(): String {
@@ -50,8 +53,8 @@ object LanDiscoveryClient {
     fun discover(
         broadcastAddress: String = "255.255.255.255",
         discoveryPort: Int = ProtocolConstants.DISCOVERY_PORT,
-        timeoutMs: Long = 800L,
-        retries: Int = 2,
+        timeoutMs: Long = DEFAULT_DISCOVERY_TIMEOUT_MS,
+        retries: Int = DEFAULT_DISCOVERY_RETRIES,
         bindHost: String = "0.0.0.0",
         additionalBroadcastAddresses: List<String> = emptyList(),
     ): List<DiscoveredPublisher> {
