@@ -273,6 +273,56 @@ class _MockDiscoveryResponder(asyncio.DatagramProtocol):
         self._transport.sendto(bye_pkt, addr)
 
 
+class _DelayedDiscoveryResponder(asyncio.DatagramProtocol):
+    """UDP test responder simulating an Android phone waking up from Wi-Fi DTIM sleep."""
+
+    def __init__(self, stream_id: uuid.UUID, *, delay_sec: float = 0.95) -> None:
+        self._stream_id = stream_id
+        self._delay_sec = delay_sec
+        self._transport: asyncio.DatagramTransport | None = None
+        self._replied = False
+        self._reply_task: asyncio.Task[None] | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        assert isinstance(transport, asyncio.DatagramTransport)
+        self._transport = transport
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self._replied:
+            return
+        discover = decode_discovery(data)
+        if discover["type"] != "DISCOVER":
+            return
+        self._replied = True
+        nonce = str(discover["nonce"])
+        self._reply_task = asyncio.create_task(self._send_delayed_announce(nonce, addr))
+
+    async def _send_delayed_announce(self, nonce: str, addr: tuple[str, int]) -> None:
+        await asyncio.sleep(self._delay_sec)
+        if self._transport is None or self._transport.is_closing():
+            return
+        announce = encode_discovery(
+            make_announce(
+                nonce=nonce,
+                stream_id=self._stream_id,
+                publisher_name="Pixel 8",
+                platform="android",
+                tcp_port=45800,
+                listeners=0,
+                max_listeners=5,
+            )
+        )
+        self._transport.sendto(announce, addr)
+
+    async def close(self) -> None:
+        if self._reply_task is not None and not self._reply_task.done():
+            self._reply_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reply_task
+        if self._transport is not None:
+            self._transport.close()
+
+
 async def _wait_for_state(
     client: ListenerClient,
     expected: ListenerState,
@@ -320,6 +370,33 @@ def test_ping_pong_discovery_filters_nonce_and_deduplicates() -> None:
             listeners=2,
             max_listeners=5,
         )
+
+    asyncio.run(_run())
+
+
+def test_ping_pong_discovery_default_window_finds_delayed_wifi_publisher() -> None:
+    async def _run() -> None:
+        expected_id = uuid.uuid4()
+        loop = asyncio.get_running_loop()
+        responder = _DelayedDiscoveryResponder(expected_id, delay_sec=0.95)
+
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: responder,
+            local_addr=("127.0.0.1", 0),
+        )
+        try:
+            discovery_port = int(transport.get_extra_info("sockname")[1])
+            found = await discover_publishers(
+                broadcast_address="127.0.0.1",
+                discovery_port=discovery_port,
+            )
+        finally:
+            await responder.close()
+
+        assert len(found) == 1
+        assert found[0].stream_id == str(expected_id)
+        assert found[0].publisher_name == "Pixel 8"
+        assert found[0].platform == "android"
 
     asyncio.run(_run())
 

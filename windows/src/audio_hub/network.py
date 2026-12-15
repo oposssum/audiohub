@@ -39,6 +39,9 @@ from audio_hub.protocol import (
     unpack_media_header,
 )
 
+DEFAULT_DISCOVERY_TIMEOUT_SEC = 1.5
+DEFAULT_DISCOVERY_RETRIES = 3
+
 
 class ListenerError(RuntimeError):
     """Raised when a Listener control handshake or connection fails."""
@@ -200,11 +203,14 @@ async def discover_publishers(
     *,
     broadcast_address: str = "255.255.255.255",
     discovery_port: int = DISCOVERY_PORT,
-    timeout_sec: float = 0.75,
+    timeout_sec: float = DEFAULT_DISCOVERY_TIMEOUT_SEC,
+    retries: int = DEFAULT_DISCOVERY_RETRIES,
 ) -> list[DiscoveredPublisher]:
     """Broadcast Ping-Pong DISCOVER probes across active LAN interfaces and collect ANNOUNCEs."""
     if timeout_sec <= 0.0:
         raise ValueError("timeout_sec must be positive")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 1:
+        raise ValueError("retries must be a positive integer")
 
     nonce = generate_nonce()
     probe = encode_discovery(make_discover(nonce=nonce))
@@ -243,14 +249,15 @@ async def discover_publishers(
                     with contextlib.suppress(OSError):
                         transport.sendto(probe, (dst_ip, discovery_port))
 
-        _send_all_probes()
-        if timeout_sec >= 0.2:
-            half_wait = timeout_sec * 0.5
-            await asyncio.sleep(half_wait)
+        send_attempts = retries if timeout_sec >= 0.2 else 1
+        slice_sec = timeout_sec / send_attempts
+        for attempt in range(send_attempts):
             _send_all_probes()
-            await asyncio.sleep(timeout_sec - half_wait)
-        else:
-            await asyncio.sleep(timeout_sec)
+            if attempt + 1 < send_attempts:
+                await asyncio.sleep(slice_sec)
+            else:
+                remaining = timeout_sec - slice_sec * (send_attempts - 1)
+                await asyncio.sleep(max(0.0, remaining))
     finally:
         for transport, _ in endpoints:
             transport.close()
