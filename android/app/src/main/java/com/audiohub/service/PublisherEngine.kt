@@ -123,6 +123,7 @@ class PublisherEngine(
     private val configuredTcpPort: Int = tcpPort
     private val configuredDiscoveryPort: Int = discoveryPort
     private val stateLock = Any()
+    private val statusEmitLock = Any()
     private val running = AtomicBoolean(false)
 
     @Volatile
@@ -813,7 +814,9 @@ class PublisherEngine(
 
     private fun emitStatus() {
         onStatusChanged?.let { callback ->
-            runCatching { callback(status()) }
+            synchronized(statusEmitLock) {
+                runCatching { callback(status()) }
+            }
         }
     }
 }

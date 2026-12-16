@@ -22,6 +22,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class PublisherEngineTest {
@@ -346,6 +347,52 @@ class PublisherEngineTest {
         assertEquals(1L, decoded1.sequence)
         assertEquals(240UL, decoded1.timestampSamples)
         assertArrayEquals(frame1, decoded1.payload)
+    }
+
+    @Test
+    fun serializedStatusEmission_preventsOutOfOrderListenerCountRegressionOnDisconnect() {
+        val activeCallbacks = AtomicInteger(0)
+        val maxConcurrentCallbacks = AtomicInteger(0)
+        val latestStatus = AtomicReference<PublisherStatus?>(null)
+        val delayedFirstConnect = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val instance = PublisherEngine(
+            publisherName = "Pixel 7",
+            bindHost = "127.0.0.1",
+            tcpPort = 0,
+            discoveryPort = 0,
+            broadcastAddress = "127.0.0.1",
+            heartbeatIntervalMs = 100L,
+            connectionTimeoutMs = 250L,
+            onStatusChanged = { snapshot ->
+                val concurrency = activeCallbacks.incrementAndGet()
+                maxConcurrentCallbacks.updateAndGet { prev -> maxOf(prev, concurrency) }
+                try {
+                    if (snapshot.listenersCount == 1 && delayedFirstConnect.compareAndSet(false, true)) {
+                        Thread.sleep(60L)
+                    }
+                    latestStatus.set(snapshot)
+                } finally {
+                    activeCallbacks.decrementAndGet()
+                }
+            },
+        )
+        instance.start()
+        engine = instance
+
+        val (tcp, _) = connectListener(instance.tcpPort)
+        val input = BufferedInputStream(tcp.getInputStream())
+        assertTrue(readControlLine(input) is ControlMessage.JoinAccept)
+
+        // Immediately send LEAVE so client teardown and media-sender reaping race with connect callback
+        tcp.getOutputStream().write(ProtocolCodec.encodeControl(ControlMessage.Leave))
+        tcp.getOutputStream().flush()
+
+        waitUntil(timeoutMs = 1_500) {
+            instance.status().listenersCount == 0 && latestStatus.get()?.listenersCount == 0
+        }
+        assertEquals(1, maxConcurrentCallbacks.get())
+        assertEquals(0, latestStatus.get()?.listenersCount)
     }
 
     private fun waitUntil(timeoutMs: Long, condition: () -> Boolean) {
