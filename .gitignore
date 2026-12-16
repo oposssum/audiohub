@@ -96,3 +96,4 @@ credentials/
 # ===== Local tooling =====
 node_modules/
 .claude
+BACKLOG.md
