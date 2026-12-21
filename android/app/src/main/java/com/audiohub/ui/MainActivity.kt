@@ -56,6 +56,9 @@ class MainActivity : Activity() {
     private var pendingPublisherName: String? = null
     private var isRendering = false
 
+    // Header
+    private lateinit var appVersionText: TextView
+
     // Mode switch
     private lateinit var modeRadioGroup: RadioGroup
     private lateinit var radioListenMode: RadioButton
@@ -190,6 +193,17 @@ class MainActivity : Activity() {
     }
 
     private fun bindViews() {
+        appVersionText = findViewById(R.id.appVersionText)
+        val versionName = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0)).versionName
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0).versionName
+            }
+        }.getOrNull()
+        appVersionText.text = formatAppVersion(versionName)
+
         modeRadioGroup = findViewById(R.id.modeRadioGroup)
         radioListenMode = findViewById(R.id.radioListenMode)
         radioBroadcastMode = findViewById(R.id.radioBroadcastMode)

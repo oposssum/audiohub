@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from audio_hub import __version__
 from audio_hub.audio import BufferProfile
 from audio_hub.network import DiscoveredPublisher
 from audio_hub.publisher_server import PublisherServer
@@ -122,6 +123,27 @@ def _wait_tk_until(
     app.flush_ui()
     root.update()
     assert predicate()
+
+
+def test_ui_window_title_displays_app_version(tmp_path: Path) -> None:
+    root = _create_tk_root()
+    cfg_path = tmp_path / "config.json"
+    fake_sd = _FakeSoundDevice()
+
+    async def _empty_discover(**_kwargs: Any) -> list[DiscoveredPublisher]:
+        return []
+
+    app = AudioHubApp(
+        root,
+        config_path=cfg_path,
+        sd_module=fake_sd,
+        discover_fn=_empty_discover,
+        poll_interval_ms=25,
+    )
+    try:
+        assert root.title() == f"AudioHub v{__version__}"
+    finally:
+        app.shutdown()
 
 
 def test_asyncio_bridge_executes_coroutines_and_stops_cleanly() -> None:

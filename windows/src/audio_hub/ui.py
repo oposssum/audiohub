@@ -15,6 +15,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
+from audio_hub import __version__
 from audio_hub.audio import BufferProfile, JitterBuffer
 from audio_hub.capture import (
     AudioCapture,
@@ -219,7 +220,7 @@ class AudioHubApp:
         )
 
     def _configure_window(self) -> None:
-        self._root.title("AudioHub")
+        self._root.title(f"AudioHub v{__version__}")
         self._root.minsize(460, 470)
         self._root.resizable(True, True)
         self._root.protocol("WM_DELETE_WINDOW", self.shutdown)
