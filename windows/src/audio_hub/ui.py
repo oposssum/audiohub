@@ -8,6 +8,7 @@ import contextlib
 import queue
 import threading
 import tkinter as tk
+import weakref
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +48,18 @@ from audio_hub.settings import AppMode, load_settings, save_settings
 
 _SYSTEM_DEFAULT_OUTPUT_LABEL = "System Default"
 _SYSTEM_DEFAULT_CAPTURE_LABEL = "System Default (WASAPI Loopback)"
+
+
+def _weak_callback(callback: Callable[..., None]) -> Callable[..., None]:
+    """Wrap a bound method in a weak reference so worker objects never keep the Tk app alive."""
+    method_ref = weakref.WeakMethod(callback)
+
+    def _invoke(*args: Any) -> None:
+        target = method_ref()
+        if target is not None:
+            target(*args)
+
+    return _invoke
 
 
 class AsyncioBridge:
@@ -138,7 +151,7 @@ class AudioHubApp:
                 volume=self._settings.volume,
             ),
             sd_module=self._sd_module,
-            on_device_disconnected=self._on_output_device_disconnected,
+            on_device_disconnected=_weak_callback(self._on_output_device_disconnected),
         )
         self._listener_client = self._build_listener_client()
         self._listener_active = False
@@ -201,7 +214,7 @@ class AudioHubApp:
         return ListenerClient(
             self._jitter_buffer,
             auto_reconnect=self._settings.auto_reconnect,
-            on_state_change=self._on_listener_state_change,
+            on_state_change=_weak_callback(self._on_listener_state_change),
         )
 
     def _configure_window(self) -> None:
@@ -575,14 +588,14 @@ class AudioHubApp:
         capture_dev = self._capture_devices_map.get(self.capture_device_var.get())
         server = self._server_factory(
             publisher_name=resolved_name,
-            on_state_change=self._on_publisher_state_change,
-            on_listeners_change=self._on_publisher_listeners_change,
+            on_state_change=_weak_callback(self._on_publisher_state_change),
+            on_listeners_change=_weak_callback(self._on_publisher_listeners_change),
         )
         capture = AudioCapture(
             config=PublisherCaptureConfig(device=capture_dev),
             sd_module=self._sd_module,
             on_frame=server.publish_frame,
-            on_device_disconnected=self._on_capture_device_disconnected,
+            on_device_disconnected=_weak_callback(self._on_capture_device_disconnected),
         )
 
         self._broadcast_starting = True
