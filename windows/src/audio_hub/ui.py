@@ -155,6 +155,7 @@ class AudioHubApp:
         )
         self._listener_client = self._build_listener_client()
         self._listener_active = False
+        self._listener_disconnecting = False
         self._discovered: list[DiscoveredPublisher] = []
         self._output_devices_map: dict[str, int | str | None] = {_SYSTEM_DEFAULT_OUTPUT_LABEL: None}
 
@@ -514,10 +515,16 @@ class AudioHubApp:
 
     def _on_publisher_double_clicked(self, _event: Any) -> None:
         self._on_publisher_selected(None)
-        if not self._listener_active and self.host_var.get().strip():
+        if (
+            not self._listener_active
+            and not self._listener_disconnecting
+            and self.host_var.get().strip()
+        ):
             self.start_listen()
 
     def toggle_listen(self) -> None:
+        if self._listener_disconnecting:
+            return
         if self._listener_active:
             self.stop_listen()
         else:
@@ -525,6 +532,8 @@ class AudioHubApp:
 
     def start_listen(self) -> None:
         """Start audio output and connect ListenerClient to the configured host:port."""
+        if self._listener_disconnecting:
+            return
         host = self.host_var.get().strip()
         if not host:
             self.listen_status_var.set("Error: Enter a Publisher IP address or select from list")
@@ -557,13 +566,35 @@ class AudioHubApp:
         self._bridge.submit(self._listener_client.connect(host, port))
 
     def stop_listen(self) -> None:
-        """Disconnect ListenerClient and stop PortAudio output."""
+        """Disconnect ListenerClient, flush LEAVE, and stop PortAudio output."""
+        if self._listener_disconnecting:
+            return
         self._listener_active = False
+        self._listener_disconnecting = True
+        self.listen_button_var.set("Disconnecting...")
+        self._connect_btn.configure(state="disabled")
+        self.listen_status_var.set("Disconnecting...")
+        self._audio_output.stop()
+
+        async def _disconnect_sequence() -> None:
+            try:
+                with contextlib.suppress(Exception):
+                    await self._listener_client.disconnect()
+            finally:
+                self._schedule_ui(self._on_listener_disconnect_finished)
+
+        try:
+            self._bridge.submit(_disconnect_sequence())
+        except Exception:
+            self._on_listener_disconnect_finished()
+
+    def _on_listener_disconnect_finished(self) -> None:
+        self._listener_disconnecting = False
+        if self._listener_active or self._shutting_down:
+            return
+        self._connect_btn.configure(state="normal")
         self.listen_button_var.set("Connect")
         self.listen_status_var.set("Disconnected")
-        self._audio_output.stop()
-        with contextlib.suppress(Exception):
-            self._bridge.submit(self._listener_client.disconnect())
 
     def toggle_broadcast(self) -> None:
         if self._broadcast_starting:
@@ -866,8 +897,9 @@ class AudioHubApp:
             with contextlib.suppress(Exception):
                 self._bridge.submit(server.stop()).result(timeout=1.0)
 
-        if self._listener_active:
+        if self._listener_active or self._listener_disconnecting:
             self._listener_active = False
+            self._listener_disconnecting = False
             with contextlib.suppress(Exception):
                 self._bridge.submit(self._listener_client.disconnect()).result(timeout=1.0)
 

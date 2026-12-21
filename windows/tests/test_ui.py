@@ -349,12 +349,86 @@ def test_ui_buffer_profile_switch_to_low_latency_preserves_active_listener_sessi
 
         # Manual disconnect and reconnect under Low Latency must also succeed cleanly
         app.stop_listen()
-        _wait_tk_until(root, app, lambda: not app.is_listening and server.listeners_count == 0)
+        _wait_tk_until(
+            root,
+            app,
+            lambda: (
+                not app.is_listening
+                and app.listen_button_var.get() == "Connect"
+                and server.listeners_count == 0
+            ),
+        )
 
         app.start_listen()
         _wait_tk_until(root, app, lambda: app.is_listening and server.listeners_count == 1)
         assert app.listen_button_var.get() == "Disconnect"
         assert app._audio_output.is_running is True
+    finally:
+        with contextlib.suppress(Exception):
+            app._bridge.submit(server.stop()).result(timeout=1.0)
+        app.shutdown()
+
+
+def test_ui_rapid_disconnect_connect_waits_for_leave_flush(tmp_path: Path) -> None:
+    root = _create_tk_root()
+    cfg_path = tmp_path / "config.json"
+    fake_sd = _FakeSoundDevice()
+
+    async def _empty_discover(**_kwargs: Any) -> list[DiscoveredPublisher]:
+        return []
+
+    server = PublisherServer(
+        publisher_name="AndroidPub",
+        bind_host="127.0.0.1",
+        tcp_port=0,
+        discovery_port=0,
+        bye_broadcast_port=0,
+    )
+    app = AudioHubApp(
+        root,
+        config_path=cfg_path,
+        sd_module=fake_sd,
+        discover_fn=_empty_discover,
+        poll_interval_ms=25,
+    )
+    try:
+        app._bridge.submit(server.start()).result(timeout=1.0)
+        app.host_var.set("127.0.0.1")
+        app.port_var.set(str(server.tcp_port))
+
+        app.start_listen()
+        _wait_tk_until(root, app, lambda: app.is_listening and server.listeners_count == 1)
+        streams_before = len(fake_sd.output_streams)
+
+        # Disconnect starts asynchronous LEAVE teardown; the button must reflect that
+        app.stop_listen()
+        assert app.listen_button_var.get() == "Disconnecting..."
+        assert app._connect_btn.instate(["disabled"])
+        assert app.is_listening is False
+
+        # A rapid second click while disconnecting must be ignored
+        app.toggle_listen()
+        assert app.listen_button_var.get() == "Disconnecting..."
+        assert app.is_listening is False
+        assert app._audio_output.is_running is False
+        assert len(fake_sd.output_streams) == streams_before
+
+        # Button re-enables only after LEAVE is flushed and the publisher frees the slot
+        _wait_tk_until(
+            root,
+            app,
+            lambda: (
+                app.listen_button_var.get() == "Connect"
+                and server.listeners_count == 0
+            ),
+        )
+        assert not app._connect_btn.instate(["disabled"])
+        assert app.is_listening is False
+
+        # A subsequent connect after teardown completes must work normally
+        app.start_listen()
+        _wait_tk_until(root, app, lambda: app.is_listening and server.listeners_count == 1)
+        assert app.listen_button_var.get() == "Disconnect"
     finally:
         with contextlib.suppress(Exception):
             app._bridge.submit(server.stop()).result(timeout=1.0)

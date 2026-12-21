@@ -344,6 +344,7 @@ class ListenerClient:
         self._session_task: asyncio.Task[None] | None = None
         self._active_writer: asyncio.StreamWriter | None = None
         self._stop_event: asyncio.Event | None = None
+        self._lifecycle_lock = asyncio.Lock()
 
     @property
     def state(self) -> ListenerState:
@@ -387,20 +388,27 @@ class ListenerClient:
         if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
             raise ValueError("Publisher port must be between 1 and 65535")
 
-        await self.disconnect()
+        async with self._lifecycle_lock:
+            await self._disconnect_locked()
 
-        self._stop_event = asyncio.Event()
-        with self._lock:
-            self._host = clean_host
-            self._port = port
-            self._reconnect_attempts = 0
-            self._last_error = ""
+            self._stop_event = asyncio.Event()
+            with self._lock:
+                self._host = clean_host
+                self._port = port
+                self._reconnect_attempts = 0
+                self._last_error = ""
 
-        self._set_state(ListenerState.CONNECTING, f"Connecting to {clean_host}:{port}")
-        self._session_task = asyncio.create_task(self._session_supervisor(clean_host, port))
+            self._set_state(ListenerState.CONNECTING, f"Connecting to {clean_host}:{port}")
+            self._session_task = asyncio.create_task(
+                self._session_supervisor(clean_host, port)
+            )
 
     async def disconnect(self) -> None:
         """Gracefully send LEAVE, close sockets, and stop any reconnect loop."""
+        async with self._lifecycle_lock:
+            await self._disconnect_locked()
+
+    async def _disconnect_locked(self) -> None:
         stop_event = self._stop_event
         if stop_event is not None:
             stop_event.set()

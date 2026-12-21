@@ -560,3 +560,94 @@ def test_listener_handles_join_reject_and_auto_reconnect() -> None:
             await server.stop()
 
     asyncio.run(_run())
+
+
+class _SlowFirstLeaveDrainWriter:
+    """StreamWriter proxy that stalls the first drain() to emulate a slow LEAVE flush."""
+
+    def __init__(self, inner: asyncio.StreamWriter, gate: asyncio.Event) -> None:
+        self._inner = inner
+        self._gate = gate
+        self._first_drain = True
+
+    def is_closing(self) -> bool:
+        return self._inner.is_closing()
+
+    def write(self, data: bytes) -> None:
+        self._inner.write(data)
+
+    async def drain(self) -> None:
+        if self._first_drain:
+            self._first_drain = False
+            await self._gate.wait()
+        await self._inner.drain()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    async def wait_closed(self) -> None:
+        await self._inner.wait_closed()
+
+
+def test_listener_connect_awaits_pending_disconnect_and_preserves_new_session() -> None:
+    async def _run() -> None:
+        server = MockPublisherServer(publisher_name="Pixel 8", platform="android")
+        await server.start()
+
+        jb = JitterBuffer(target_frames=2, max_frames=10)
+        client = ListenerClient(
+            jb,
+            heartbeat_interval_sec=0.1,
+            connection_timeout_sec=1.0,
+        )
+        gate = asyncio.Event()
+        pending_disconnect: asyncio.Task[None] | None = None
+        new_connect: asyncio.Task[None] | None = None
+        try:
+            await client.connect("127.0.0.1", server.tcp_port)
+            await asyncio.wait_for(server.handshake_event.wait(), timeout=1.0)
+            await _wait_for_state(client, ListenerState.CONNECTED)
+
+            real_writer = client._active_writer
+            assert real_writer is not None
+            client._active_writer = _SlowFirstLeaveDrainWriter(real_writer, gate)  # type: ignore[assignment]
+            server.handshake_event.clear()
+
+            pending_disconnect = asyncio.create_task(client.disconnect())
+            await asyncio.sleep(0)
+            assert pending_disconnect.done() is False
+
+            new_connect = asyncio.create_task(
+                client.connect("127.0.0.1", server.tcp_port)
+            )
+            done, _ = await asyncio.wait({new_connect}, timeout=0.1)
+            assert new_connect not in done, (
+                "connect() must wait for the pending disconnect() teardown to finish"
+            )
+
+            gate.set()
+            await asyncio.gather(pending_disconnect, new_connect)
+            await asyncio.wait_for(server.handshake_event.wait(), timeout=1.0)
+            await _wait_for_state(client, ListenerState.CONNECTED)
+
+            # The stale disconnect must not tear down the newly established session
+            await asyncio.sleep(0.05)
+            assert client.state is ListenerState.CONNECTED
+
+            server.leave_event.clear()
+            await client.disconnect()
+            await asyncio.wait_for(server.leave_event.wait(), timeout=1.0)
+            assert client.state is ListenerState.DISCONNECTED
+        finally:
+            gate.set()
+            tasks = [
+                task
+                for task in (pending_disconnect, new_connect)
+                if task is not None
+            ]
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await client.disconnect()
+            await server.stop()
+
+    asyncio.run(_run())
