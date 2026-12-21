@@ -203,18 +203,26 @@ class JitterBuffer:
             return self._max_frames
 
     def set_profile(self, profile: BufferProfile) -> None:
-        """Switch latency profile on the fly without discarding buffered audio."""
+        """Switch latency profile on the fly, trimming excess frames when latency is lowered."""
         if not isinstance(profile, BufferProfile):
             raise ValueError("profile must be a BufferProfile instance")
         with self._lock:
+            previous_target = self._target_frames
             self._profile = profile
             self._target_frames = profile.target_frames
             self._max_frames = profile.max_frames
-            while len(self._queue) > self._max_frames:
+            # Lowering latency drains oldest frames down to the new target so delay drops immediately.
+            trim_limit = (
+                self._target_frames
+                if self._target_frames < previous_target
+                else self._max_frames
+            )
+            while len(self._queue) > trim_limit:
                 self._queue.popleft()
                 self._overflow_drops += 1
-            if self._ema_depth > float(self._max_frames):
-                self._ema_depth = float(self._max_frames)
+            depth_cap = float(max(len(self._queue), self._target_frames))
+            if self._ema_depth > depth_cap:
+                self._ema_depth = depth_cap
             if not self._ready and len(self._queue) >= self._target_frames:
                 self._ready = True
                 self._ema_depth = float(len(self._queue))

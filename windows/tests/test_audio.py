@@ -256,18 +256,67 @@ def test_jitter_buffer_set_profile_switches_thresholds_on_the_fly() -> None:
     assert jb.buffered_frames == 35
     assert jb.ready is True
 
-    # Switching to LOW_LATENCY shrinks max_frames to 27 and trims oldest frames without resetting
+    # Switching to LOW_LATENCY trims oldest frames down to target_frames (9) without resetting
     jb.set_profile(BufferProfile.LOW_LATENCY)
     assert jb.profile is BufferProfile.LOW_LATENCY
     assert jb.target_frames == 9
     assert jb.max_frames == 27
-    assert jb.buffered_frames == 27
+    assert jb.buffered_frames == 9
     assert jb.ready is True
-    assert jb.stats().overflow_drops == 8
-    assert jb.pop_frame() == frames[8]
+    assert jb.stats().overflow_drops == 26
+    assert jb.pop_frame() == frames[26]
 
-    # Switching back to STABLE_WIFI updates targets cleanly
+    # Switching back to STABLE_WIFI updates targets cleanly and preserves remaining frames
     jb.set_profile(BufferProfile.STABLE_WIFI)
     assert jb.profile is BufferProfile.STABLE_WIFI
     assert jb.target_frames == 20
     assert jb.max_frames == 60
+    assert jb.buffered_frames == 8
+    assert jb.ready is True
+    assert jb.stats().overflow_drops == 26
+
+
+def test_jitter_buffer_lowering_profile_trims_queued_frames_to_target_frames() -> None:
+    jb = JitterBuffer(profile=BufferProfile.STABLE_WIFI)
+    frames = [
+        _make_sine_frame(i * 10)
+        for i in range(BufferProfile.STABLE_WIFI.target_frames)
+    ]
+    for seq, frame in enumerate(frames):
+        jb.push_packet(seq, frame)
+
+    assert jb.buffered_frames == 20
+    assert jb.ready is True
+
+    # Stable -> Low Latency must drain oldest frames down to the new target so latency drops now
+    jb.set_profile(BufferProfile.LOW_LATENCY)
+    assert jb.buffered_frames == BufferProfile.LOW_LATENCY.target_frames == 9
+    assert jb.ready is True
+    assert jb.stats().overflow_drops == 11
+    assert jb.pop_frame() == frames[11]
+
+    # Low Latency -> Stable Wi-Fi must keep buffered frames and let the queue grow naturally
+    jb_raise = JitterBuffer(profile=BufferProfile.LOW_LATENCY)
+    low_frames = [
+        _make_sine_frame(i * 10)
+        for i in range(BufferProfile.LOW_LATENCY.target_frames)
+    ]
+    for seq, frame in enumerate(low_frames):
+        jb_raise.push_packet(seq, frame)
+    jb_raise.set_profile(BufferProfile.STABLE_WIFI)
+    assert jb_raise.buffered_frames == 9
+    assert jb_raise.ready is True
+    assert jb_raise.stats().overflow_drops == 0
+
+
+def test_jitter_buffer_lowering_profile_promotes_ready_when_trimmed_queue_meets_target() -> None:
+    jb = JitterBuffer(profile=BufferProfile.STABLE_WIFI)
+    for seq in range(10):
+        jb.push_packet(seq, _make_sine_frame(seq * 10))
+    assert jb.ready is False
+    assert jb.buffered_frames == 10
+
+    jb.set_profile(BufferProfile.LOW_LATENCY)
+    assert jb.buffered_frames == 9
+    assert jb.ready is True
+    assert jb.stats().overflow_drops == 1
