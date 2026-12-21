@@ -23,6 +23,19 @@ AudioHub consists of independent Android (`android/`) and Windows (`windows/`) a
     ```
     *(On Windows, use `gradlew.bat` instead of `./gradlew`.)*
 
+## Versioning
+
+The Android and Windows applications are versioned and released **independently** (both currently `1.0.0`); their version numbers MUST NOT be tied to each other.
+
+After merging significant changes into `master`, update the affected application version using the `xx.yy.zz` scheme:
+- `xx` — big release that makes the previous `xx` version obsolete (new major features/reworks, new user workflow, or a different approach to the whole app).
+- `yy` — new features or UI fixes/improvements that users will notice, but not major enough to be a big release.
+- `zz` — patches, bug fixes, and improvements not really visible to users.
+
+Version source locations (update every listed location for the affected app):
+- **Android:** `android/app/build.gradle.kts` → `android.defaultConfig.versionName` (display/package version shown next to the app title) and `versionCode` (monotonic integer; increment on every version change).
+- **Windows:** `windows/pyproject.toml` → `[project].version` and `windows/src/audio_hub/__init__.py` → `__version__` (shown in the window title). Keep both values identical.
+
 ## Brainstorm Gate Triggers
 Before writing implementation code, always align on contracts, message schemas, state transitions, and edge cases when modifying:
 - `shared/protocol/*`
