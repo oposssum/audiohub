@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
@@ -21,8 +22,6 @@ from audio_hub.protocol import (
     SAMPLE_RATE,
     SAMPLE_WIDTH,
 )
-
-import inspect
 
 SILENCE_FRAME = b"\x00" * PAYLOAD_BYTES
 _INV_SQRT2 = 0.7071067811865475
@@ -101,6 +100,18 @@ def _resolve_sd_module(sd_module: Any | None) -> Any:
     return sd if sd_module is None else sd_module
 
 
+def _resolve_pa_module(pa_module: Any | None) -> Any:
+    if pa_module is not None:
+        return pa_module
+    try:
+        import pyaudiowpatch as pyaudio
+    except ImportError as exc:
+        raise AudioCaptureError(
+            "PyAudioWPatch is required for Windows WASAPI loopback capture"
+        ) from exc
+    return pyaudio
+
+
 def _portaudio_error_types(sd_module: Any) -> tuple[type[BaseException], ...]:
     pa_err = getattr(sd_module, "PortAudioError", None)
     if isinstance(pa_err, type) and issubclass(pa_err, BaseException):
@@ -126,29 +137,101 @@ def _build_wasapi_loopback_settings(sd_module: Any) -> Any:
         raise AudioCaptureError(
             "sounddevice build does not expose WasapiSettings for Windows WASAPI loopback"
         )
-    accepts_auto_convert = False
     try:
         params = inspect.signature(wasapi_cls).parameters
-        accepts_auto_convert = "auto_convert" in params
-    except (TypeError, ValueError):
-        accepts_auto_convert = False
+    except (TypeError, ValueError) as exc:
+        raise AudioCaptureError(
+            "Unable to inspect WasapiSettings loopback support"
+        ) from exc
+
+    if "loopback" not in params:
+        raise AudioCaptureError(
+            "Installed sounddevice.WasapiSettings does not support WASAPI loopback; use PyAudioWPatch"
+        )
 
     kwargs: dict[str, Any] = {"loopback": True}
-    if accepts_auto_convert:
+    if "auto_convert" in params:
         kwargs["auto_convert"] = True
+    return wasapi_cls(**kwargs)
+
+
+def _list_pyaudio_loopback_devices(*, pa_module: Any | None = None) -> list[LoopbackDeviceInfo]:
+    """Query active Windows WASAPI loopback endpoints via PyAudioWPatch."""
+    pa_mod = _resolve_pa_module(pa_module)
     try:
-        return wasapi_cls(**kwargs)
-    except TypeError:
-        fallback_kwargs: dict[str, Any] = {}
-        if accepts_auto_convert:
-            fallback_kwargs["auto_convert"] = True
-        settings = wasapi_cls(**fallback_kwargs)
-        settings.loopback = True
-        return settings
+        pa = pa_mod.PyAudio()
+    except (OSError, RuntimeError) as exc:
+        raise AudioCaptureError(f"Failed to initialize PyAudioWPatch: {exc}") from exc
+
+    try:
+        default_idx: int | None = None
+        try:
+            default_info = pa.get_default_wasapi_loopback()
+            if isinstance(default_info, dict) and isinstance(default_info.get("index"), int):
+                default_idx = int(default_info["index"])
+        except (OSError, RuntimeError, LookupError):
+            default_idx = None
+
+        raw_loopbacks: list[dict[str, Any]] = []
+        gen = getattr(pa, "get_loopback_device_info_generator", None)
+        if callable(gen):
+            try:
+                raw_loopbacks = [dict(item) for item in gen() if isinstance(item, dict)]
+            except (OSError, RuntimeError) as exc:
+                raise AudioCaptureError(f"Failed to enumerate WASAPI loopback devices: {exc}") from exc
+        else:
+            count = int(pa.get_device_count())
+            for idx in range(count):
+                info = pa.get_device_info_by_index(idx)
+                if isinstance(info, dict) and info.get("isLoopbackDevice"):
+                    raw_loopbacks.append(dict(info))
+
+        hostapi_cache: dict[int, str] = {}
+        devices: list[LoopbackDeviceInfo] = []
+        for dev in raw_loopbacks:
+            channels = int(dev.get("maxInputChannels", 0))
+            if channels < 1:
+                continue
+            idx = int(dev.get("index", -1))
+            if idx < 0:
+                continue
+            hostapi_idx = int(dev.get("hostApi", -1))
+            if hostapi_idx not in hostapi_cache:
+                hostapi_name = "Windows WASAPI"
+                if hostapi_idx >= 0:
+                    try:
+                        api_info = pa.get_host_api_info_by_index(hostapi_idx)
+                        if isinstance(api_info, dict) and isinstance(api_info.get("name"), str):
+                            hostapi_name = api_info["name"]
+                    except (OSError, RuntimeError):
+                        pass
+                hostapi_cache[hostapi_idx] = hostapi_name
+
+            devices.append(
+                LoopbackDeviceInfo(
+                    index=idx,
+                    name=str(dev.get("name", f"WASAPI Loopback {idx}")),
+                    hostapi=hostapi_idx,
+                    hostapi_name=hostapi_cache[hostapi_idx],
+                    max_output_channels=channels,
+                    default_samplerate=float(dev.get("defaultSampleRate", float(SAMPLE_RATE))),
+                    is_default=(default_idx is not None and idx == default_idx),
+                )
+            )
+
+        if devices and not any(item.is_default for item in devices):
+            first = devices[0]
+            devices[0] = replace(first, is_default=True)
+        return devices
+    finally:
+        try:
+            pa.terminate()
+        except (OSError, RuntimeError):
+            pass
 
 
-def list_loopback_devices(*, sd_module: Any | None = None) -> list[LoopbackDeviceInfo]:
-    """Query active Windows WASAPI playback devices eligible for non-destructive loopback."""
+def _list_sounddevice_loopback_devices(*, sd_module: Any) -> list[LoopbackDeviceInfo]:
+    """Query active Windows WASAPI playback devices from an injected sounddevice module."""
     module = _resolve_sd_module(sd_module)
     err_types = _portaudio_error_types(module)
     try:
@@ -234,13 +317,25 @@ def list_loopback_devices(*, sd_module: Any | None = None) -> list[LoopbackDevic
     ]
 
 
+def list_loopback_devices(
+    *,
+    sd_module: Any | None = None,
+    pa_module: Any | None = None,
+) -> list[LoopbackDeviceInfo]:
+    """Query active Windows WASAPI playback devices eligible for non-destructive loopback."""
+    if pa_module is not None or sd_module is None:
+        return _list_pyaudio_loopback_devices(pa_module=pa_module)
+    return _list_sounddevice_loopback_devices(sd_module=sd_module)
+
+
 def resolve_loopback_device(
     device: int | str | None,
     *,
     sd_module: Any | None = None,
+    pa_module: Any | None = None,
 ) -> LoopbackDeviceInfo:
     """Resolve an optional device index or substring name into a WASAPI LoopbackDeviceInfo."""
-    devices = list_loopback_devices(sd_module=sd_module)
+    devices = list_loopback_devices(sd_module=sd_module, pa_module=pa_module)
     if not devices:
         raise AudioCaptureError("No Windows WASAPI output devices are available for loopback capture")
 
@@ -444,16 +539,22 @@ class AudioCapture:
         *,
         config: PublisherCaptureConfig | None = None,
         sd_module: Any | None = None,
+        pa_module: Any | None = None,
         on_frame: Callable[[bytes], None] | None = None,
         on_device_disconnected: Callable[[str], None] | None = None,
     ) -> None:
         self._config = PublisherCaptureConfig() if config is None else config
+        self._sd_explicit = sd_module is not None
         self._sd = _resolve_sd_module(sd_module)
+        self._pa_module = pa_module
         self._on_frame = on_frame
         self._on_device_disconnected = on_device_disconnected
 
         self._lock = threading.Lock()
         self._stream: Any | None = None
+        self._pa_instance: Any | None = None
+        self._pa_continue: int = 0
+        self._pa_input_overflow: int = 1
         self._converter: Stereo48kConverter | None = None
         self._raw_queue: deque[bytes] = deque()
         self._ready_queue: deque[bytes] = deque()
@@ -505,12 +606,103 @@ class AudioCapture:
                 return
             device_spec = self._config.device
 
-        dev_info = resolve_loopback_device(device_spec, sd_module=self._sd)
-        wasapi_settings = _build_wasapi_loopback_settings(self._sd)
+        use_pyaudio = self._pa_module is not None or not self._sd_explicit
+        if use_pyaudio:
+            dev_info = resolve_loopback_device(device_spec, pa_module=self._pa_module)
+            pa_inst, opened_stream, opened_sr, opened_channels = self._open_pyaudio_stream(dev_info)
+        else:
+            dev_info = resolve_loopback_device(device_spec, sd_module=self._sd)
+            pa_inst = None
+            opened_stream, opened_sr, opened_channels = self._open_sounddevice_stream(dev_info)
 
-        native_sr = int(round(dev_info.default_samplerate))
-        if native_sr <= 0:
-            native_sr = SAMPLE_RATE
+        with self._lock:
+            self._pa_instance = pa_inst
+            self._stream = opened_stream
+            self._converter = Stereo48kConverter(
+                input_sample_rate=opened_sr,
+                input_channels=opened_channels,
+            )
+            self._raw_queue.clear()
+            self._ready_queue.clear()
+            self._running = True
+            self._disconnected = False
+            self._active_device_name = dev_info.name
+            self._active_sample_rate = opened_sr
+            self._active_channels = opened_channels
+            self._last_audio_monotonic = time.monotonic()
+            self._last_status = ""
+
+            self._stop_event.clear()
+            self._wakeup_event.clear()
+            worker = threading.Thread(
+                target=self._dispatch_loop,
+                name="audiohub-wasapi-capture",
+                daemon=True,
+            )
+            self._worker_thread = worker
+
+        worker.start()
+
+    def _open_pyaudio_stream(self, dev_info: LoopbackDeviceInfo) -> tuple[Any, Any, int, int]:
+        pa_mod = _resolve_pa_module(self._pa_module)
+        try:
+            pa_inst = pa_mod.PyAudio()
+        except (OSError, RuntimeError) as exc:
+            raise AudioCaptureError(f"Failed to initialize PyAudioWPatch: {exc}") from exc
+
+        native_sr = int(round(dev_info.default_samplerate)) or SAMPLE_RATE
+        sr_candidates = [native_sr] if native_sr == SAMPLE_RATE else [native_sr, SAMPLE_RATE]
+        dedup_channels: list[int] = []
+        for ch in (dev_info.max_output_channels, CHANNELS, 1):
+            if ch >= 1 and ch not in dedup_channels:
+                dedup_channels.append(ch)
+
+        pa_format = getattr(pa_mod, "paInt16", 8)
+        self._pa_continue = int(getattr(pa_mod, "paContinue", 0))
+        self._pa_input_overflow = int(getattr(pa_mod, "paInputOverflow", 1))
+        frames_per_buffer = self._config.blocksize if self._config.blocksize > 0 else 0
+        opened_stream: Any | None = None
+        opened_sr = native_sr
+        opened_channels = CHANNELS
+        last_exc: BaseException | None = None
+
+        try:
+            for sr in sr_candidates:
+                for ch in dedup_channels:
+                    stream: Any | None = None
+                    try:
+                        stream = pa_inst.open(
+                            format=pa_format,
+                            channels=ch,
+                            rate=sr,
+                            input=True,
+                            input_device_index=dev_info.index,
+                            frames_per_buffer=frames_per_buffer,
+                            stream_callback=self._pyaudio_callback,
+                        )
+                        stream.start_stream()
+                        opened_stream = stream
+                        opened_sr = sr
+                        opened_channels = ch
+                        break
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        last_exc = exc
+                        self._close_stream_quietly(stream)
+                if opened_stream is not None:
+                    break
+        except Exception:
+            self._terminate_pa_quietly(pa_inst)
+            raise
+
+        if opened_stream is None:
+            self._terminate_pa_quietly(pa_inst)
+            raise AudioCaptureError(f"Unable to start WASAPI loopback stream: {last_exc}") from last_exc
+
+        return pa_inst, opened_stream, opened_sr, opened_channels
+
+    def _open_sounddevice_stream(self, dev_info: LoopbackDeviceInfo) -> tuple[Any, int, int]:
+        wasapi_settings = _build_wasapi_loopback_settings(self._sd)
+        native_sr = int(round(dev_info.default_samplerate)) or SAMPLE_RATE
 
         channel_candidates = [CHANNELS, dev_info.max_output_channels] if dev_info.max_output_channels >= 2 else [1]
         dedup_channels: list[int] = []
@@ -518,10 +710,7 @@ class AudioCapture:
             if ch >= 1 and ch not in dedup_channels:
                 dedup_channels.append(ch)
 
-        sr_candidates: list[int] = [native_sr]
-        if SAMPLE_RATE not in sr_candidates:
-            sr_candidates.append(SAMPLE_RATE)
-
+        sr_candidates: list[int] = [native_sr] if native_sr == SAMPLE_RATE else [native_sr, SAMPLE_RATE]
         latency_candidates: list[str | float | None] = [self._config.latency]
         if self._config.latency == "low":
             latency_candidates.extend(["high", None])
@@ -568,32 +757,7 @@ class AudioCapture:
         if opened_stream is None:
             raise AudioCaptureError(f"Unable to start WASAPI loopback stream: {last_exc}") from last_exc
 
-        with self._lock:
-            self._stream = opened_stream
-            self._converter = Stereo48kConverter(
-                input_sample_rate=opened_sr,
-                input_channels=opened_channels,
-            )
-            self._raw_queue.clear()
-            self._ready_queue.clear()
-            self._running = True
-            self._disconnected = False
-            self._active_device_name = dev_info.name
-            self._active_sample_rate = opened_sr
-            self._active_channels = opened_channels
-            self._last_audio_monotonic = time.monotonic()
-            self._last_status = ""
-
-            self._stop_event.clear()
-            self._wakeup_event.clear()
-            worker = threading.Thread(
-                target=self._dispatch_loop,
-                name="audiohub-wasapi-capture",
-                daemon=True,
-            )
-            self._worker_thread = worker
-
-        worker.start()
+        return opened_stream, opened_sr, opened_channels
 
     def stop(self) -> None:
         """Stop the WASAPI Loopback stream and background dispatcher cleanly."""
@@ -605,10 +769,13 @@ class AudioCapture:
             self._disconnected = False
             stream = self._stream
             self._stream = None
+            pa_inst = self._pa_instance
+            self._pa_instance = None
             worker = self._worker_thread
             self._worker_thread = None
 
         self._close_stream_quietly(stream)
+        self._terminate_pa_quietly(pa_inst)
 
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)
@@ -675,23 +842,32 @@ class AudioCapture:
         if stream is None:
             return
         err_types = _portaudio_error_types(self._sd)
+        for method_name in ("stop_stream", "stop", "close"):
+            fn = getattr(stream, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except err_types:
+                    pass
+
+    @staticmethod
+    def _terminate_pa_quietly(pa_inst: Any | None) -> None:
+        if pa_inst is None:
+            return
         try:
-            stream.stop()
-        except err_types:
-            pass
-        try:
-            stream.close()
-        except err_types:
+            pa_inst.terminate()
+        except (OSError, RuntimeError):
             pass
 
-    def _audio_callback(
+    def _process_captured_pcm(
         self,
-        indata: Any,
+        raw_pcm: Any,
         frames: int,
-        _time_info: Any,
-        status: Any,
+        *,
+        status_text: str = "",
+        input_overflow: bool = False,
     ) -> None:
-        """PortAudio real-time callback: non-blocking PCM normalization and queue append only."""
+        """Normalize incoming PortAudio PCM buffer and enqueue 5 ms protocol frames."""
         if frames <= 0:
             return
 
@@ -700,13 +876,13 @@ class AudioCapture:
                 return
 
             self._callbacks_total += 1
-            if status:
-                self._last_status = str(status)
-                if getattr(status, "input_overflow", False):
-                    self._portaudio_overflows += 1
+            if status_text:
+                self._last_status = status_text
+            if input_overflow:
+                self._portaudio_overflows += 1
 
             expected_bytes = frames * self._active_channels * SAMPLE_WIDTH
-            raw_view = memoryview(indata)[:expected_bytes]
+            raw_view = memoryview(raw_pcm)[:expected_bytes]
             normalized_frames = self._converter.process(raw_view)
 
             self._last_audio_monotonic = time.monotonic()
@@ -722,6 +898,38 @@ class AudioCapture:
         if normalized_frames:
             self._wakeup_event.set()
 
+    def _audio_callback(
+        self,
+        indata: Any,
+        frames: int,
+        _time_info: Any,
+        status: Any,
+    ) -> None:
+        """Sounddevice real-time callback: non-blocking PCM normalization and queue append only."""
+        self._process_captured_pcm(
+            indata,
+            frames,
+            status_text=str(status) if status else "",
+            input_overflow=bool(getattr(status, "input_overflow", False)) if status else False,
+        )
+
+    def _pyaudio_callback(
+        self,
+        in_data: bytes | None,
+        frame_count: int,
+        _time_info: Any,
+        status_flags: int,
+    ) -> tuple[None, int]:
+        """PyAudioWPatch real-time callback returning (None, paContinue)."""
+        if in_data and frame_count > 0:
+            self._process_captured_pcm(
+                in_data,
+                frame_count,
+                status_text=f"flags={status_flags}" if status_flags else "",
+                input_overflow=bool(status_flags & self._pa_input_overflow),
+            )
+        return (None, self._pa_continue)
+
     def _dispatch_loop(self) -> None:
         """Background worker dispatching captured frames and pacing 5 ms silence during pauses."""
         frame_interval = FRAME_MS / 1000.0
@@ -729,6 +937,21 @@ class AudioCapture:
         next_tick = time.monotonic() + frame_interval
 
         while not self._stop_event.is_set():
+            with self._lock:
+                stream = self._stream
+                pa_inst = self._pa_instance
+                running = self._running
+            if running and pa_inst is not None and stream is not None:
+                is_active_fn = getattr(stream, "is_active", None)
+                if callable(is_active_fn):
+                    try:
+                        active = bool(is_active_fn())
+                    except (OSError, RuntimeError):
+                        active = False
+                    if not active and not self._stop_event.is_set():
+                        self._handle_stream_finished()
+                        break
+
             emitted_real = False
             while not self._stop_event.is_set():
                 with self._lock:

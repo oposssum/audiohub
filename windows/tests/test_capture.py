@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 from array import array
@@ -439,5 +440,178 @@ def test_audio_capture_falls_back_when_low_latency_rejected_by_wasapi_driver() -
         assert capture.is_running is True
         assert len(fake_sd.opened_streams) == 1
         assert fake_sd.opened_streams[0].kwargs.get("latency") == "high"
+    finally:
+        capture.stop()
+
+
+class _FakePyAudioStream:
+    def __init__(self, pa_instance: _FakePyAudioInstance, **kwargs: Any) -> None:
+        self._pa = pa_instance
+        self.kwargs = kwargs
+        self.started = False
+        self.stopped = False
+        self.closed = False
+        self.active = True
+        self.callback = kwargs.get("stream_callback")
+
+    def start_stream(self) -> None:
+        self.started = True
+
+    def stop_stream(self) -> None:
+        self.stopped = True
+        self.active = False
+
+    def close(self) -> None:
+        self.closed = True
+        self.active = False
+
+    def is_active(self) -> bool:
+        return self.active
+
+
+class _FakePyAudioInstance:
+    def __init__(self, module: _FakePyAudioModule) -> None:
+        self._module = module
+        self.terminated = False
+        self.opened_streams: list[_FakePyAudioStream] = []
+
+    def get_default_wasapi_loopback(self) -> dict[str, Any]:
+        return dict(self._module.devices[1])
+
+    def get_loopback_device_info_generator(self) -> Any:
+        for dev in self._module.devices:
+            if dev.get("isLoopbackDevice"):
+                yield dict(dev)
+
+    def get_host_api_info_by_index(self, index: int) -> dict[str, Any]:
+        return dict(self._module.hostapis[index])
+
+    def open(self, **kwargs: Any) -> _FakePyAudioStream:
+        stream = _FakePyAudioStream(self, **kwargs)
+        self.opened_streams.append(stream)
+        return stream
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+class _FakePyAudioModule:
+    paInt16 = 8
+    paContinue = 0
+    paInputOverflow = 1
+
+    def __init__(self) -> None:
+        self.hostapis = [{"name": "Windows WASAPI"}]
+        self.devices = [
+            {
+                "index": 10,
+                "name": "Speakers (Realtek) [Loopback]",
+                "hostApi": 0,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 48000.0,
+                "isLoopbackDevice": True,
+            },
+            {
+                "index": 11,
+                "name": "Headphones (USB DAC) [Loopback]",
+                "hostApi": 0,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 44100.0,
+                "isLoopbackDevice": True,
+            },
+        ]
+        self.instances: list[_FakePyAudioInstance] = []
+
+    def PyAudio(self) -> _FakePyAudioInstance:
+        inst = _FakePyAudioInstance(self)
+        self.instances.append(inst)
+        return inst
+
+
+def test_sounddevice_without_loopback_support_raises_clear_error() -> None:
+    class _StockStyleWasapiSettings:
+        def __init__(self, exclusive: bool = False, auto_convert: bool = False) -> None:
+            self.exclusive = exclusive
+            self.auto_convert = auto_convert
+
+    fake_sd = _FakeSoundDeviceModule()
+    fake_sd.WasapiSettings = _StockStyleWasapiSettings  # type: ignore[assignment]
+
+    capture = AudioCapture(config=PublisherCaptureConfig(device="Headphones"), sd_module=fake_sd)
+    with pytest.raises(AudioCaptureError, match="loopback"):
+        capture.start()
+
+
+def test_pyaudiowpatch_backend_lists_opens_captures_and_detects_disconnect() -> None:
+    fake_pa = _FakePyAudioModule()
+    devices = list_loopback_devices(pa_module=fake_pa)  # type: ignore[call-arg]
+    assert [d.index for d in devices] == [10, 11]
+    assert [d.is_default for d in devices] == [False, True]
+    assert fake_pa.instances[-1].terminated is True
+
+    received: list[bytes] = []
+    disconnects: list[str] = []
+    capture = AudioCapture(
+        config=PublisherCaptureConfig(device="Headphones", silence_pause_threshold_ms=500.0),
+        pa_module=fake_pa,  # type: ignore[call-arg]
+        on_frame=received.append,
+        on_device_disconnected=disconnects.append,
+    )
+    capture.start()
+    try:
+        pa_inst = fake_pa.instances[-1]
+        assert len(pa_inst.opened_streams) == 1
+        stream = pa_inst.opened_streams[0]
+        assert stream.started is True
+        assert stream.kwargs["input"] is True
+        assert stream.kwargs["input_device_index"] == 11
+        assert stream.kwargs["format"] == fake_pa.paInt16
+        assert stream.kwargs["channels"] == 2
+        assert stream.kwargs["rate"] == 44100
+
+        pcm_44k = _generate_sine_pcm16(44_100, 2, 441, freq_hz=440.0, amplitude=10000)
+        cb_result = stream.callback(pcm_44k, 441, {}, 0)
+        assert cb_result == (None, fake_pa.paContinue)
+
+        deadline = time.monotonic() + 0.5
+        while len(received) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(received) >= 1
+        assert all(len(frame) == PAYLOAD_BYTES for frame in received)
+
+        # Simulate endpoint unplugged (stream becomes inactive)
+        stream.active = False
+        deadline = time.monotonic() + 0.5
+        while not disconnects and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert disconnects == ["Audio capture device disconnected"]
+        assert capture.disconnected is True
+    finally:
+        capture.stop()
+
+    assert fake_pa.instances[-1].terminated is True
+    assert fake_pa.instances[-1].opened_streams[0].stopped is True
+    assert fake_pa.instances[-1].opened_streams[0].closed is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows WASAPI loopback hardware check")
+def test_real_windows_wasapi_loopback_opens_and_emits_5ms_frames() -> None:
+    devices = list_loopback_devices()
+    if not devices:
+        pytest.skip("No Windows WASAPI loopback devices present on host")
+
+    received: list[bytes] = []
+    capture = AudioCapture(
+        config=PublisherCaptureConfig(silence_pause_threshold_ms=15.0),
+        on_frame=received.append,
+    )
+    capture.start()
+    try:
+        deadline = time.monotonic() + 0.5
+        while len(received) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert capture.is_running is True
+        assert len(received) >= 2
+        assert all(len(frame) == PAYLOAD_BYTES for frame in received)
     finally:
         capture.stop()

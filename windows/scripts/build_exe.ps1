@@ -58,7 +58,7 @@ try {
 
     # Ensure package and PyInstaller are installed
     $hasPyInstaller = $true
-    & $PythonExe -c "import audio_hub, sounddevice, PyInstaller" 2>$null
+    & $PythonExe -c "import audio_hub, sounddevice, pyaudiowpatch, PyInstaller" 2>$null
     if ($LASTEXITCODE -ne 0) {
         $hasPyInstaller = $false
     }
@@ -109,6 +109,7 @@ try {
         "--workpath", $BuildDir,
         "--specpath", $WindowsDir,
         "--collect-all", "sounddevice",
+        "--collect-all", "pyaudiowpatch",
         "--hidden-import", "tkinter",
         "--hidden-import", "tkinter.ttk",
         $EntryPoint
