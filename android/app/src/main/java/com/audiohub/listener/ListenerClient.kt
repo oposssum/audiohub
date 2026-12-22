@@ -46,6 +46,7 @@ data class ListenerStatus(
     val bytesReceived: Long,
     val autoReconnect: Boolean,
     val lastError: String,
+    val terminalFailure: Boolean = false,
 )
 
 /**
@@ -107,6 +108,9 @@ class ListenerClient(
     @Volatile
     private var lastError: String = ""
 
+    @Volatile
+    private var terminalFailure: Boolean = false
+
     private val packetsReceived = AtomicLong(0L)
     private val bytesReceived = AtomicLong(0L)
 
@@ -125,6 +129,7 @@ class ListenerClient(
         bytesReceived = bytesReceived.get(),
         autoReconnect = autoReconnectEnabled,
         lastError = lastError,
+        terminalFailure = terminalFailure,
     )
 
     fun setAutoReconnect(enabled: Boolean) {
@@ -155,6 +160,7 @@ class ListenerClient(
             activePublisherName = ""
             boundUdpPort = 0
             lastError = ""
+            terminalFailure = false
             packetsReceived.set(0L)
             bytesReceived.set(0L)
             jitterBuffer.reset()
@@ -208,6 +214,7 @@ class ListenerClient(
         activePublisherName = ""
         boundUdpPort = 0
         lastError = ""
+        terminalFailure = false
         state = ListenerState.DISCONNECTED
         emitStatus()
     }
@@ -246,6 +253,7 @@ class ListenerClient(
                 activeStreamId = null
                 boundUdpPort = 0
                 lastError = fatal.message ?: fatal.code
+                terminalFailure = true
                 state = ListenerState.ERROR
                 emitStatus()
                 return
@@ -259,6 +267,7 @@ class ListenerClient(
                 activeStreamId = null
                 boundUdpPort = 0
                 lastError = reason
+                terminalFailure = false
                 state = ListenerState.ERROR
                 emitStatus()
 

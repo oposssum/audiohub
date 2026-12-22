@@ -400,6 +400,7 @@ class ListenerClientTest {
 
             val status = client.status()
             assertTrue(status.lastError.contains("Maximum 5 listeners reached"))
+            assertTrue(status.terminalFailure)
             // Must not hammer rejected server with reconnect attempts
             Thread.sleep(150L)
             assertEquals(1, server.connectionCount.size)
@@ -463,6 +464,7 @@ class ListenerClientTest {
             // Server sends no HEARTBEAT or media packets -> client must time out into ERROR
             waitForCondition(1_500L) { client.status().state == ListenerState.ERROR }
             assertNotNull(client.status().lastError)
+            assertFalse(client.status().terminalFailure)
         } finally {
             client.disconnect()
             server.stop()

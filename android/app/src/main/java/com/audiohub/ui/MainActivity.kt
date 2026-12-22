@@ -25,16 +25,14 @@ import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
 import com.audiohub.R
-import com.audiohub.listener.AudioTrackPlayer
 import com.audiohub.listener.BufferProfile
 import com.audiohub.listener.DiscoveredPublisher
-import com.audiohub.listener.JitterBuffer
 import com.audiohub.listener.JitterBufferStats
 import com.audiohub.listener.LanDiscoveryClient
-import com.audiohub.listener.ListenerClient
 import com.audiohub.listener.ListenerState
 import com.audiohub.listener.ListenerStatus
 import com.audiohub.service.AudioCaptureService
+import com.audiohub.service.ListenerPlaybackService
 import com.audiohub.service.PublisherState
 import com.audiohub.service.PublisherStatus
 
@@ -47,12 +45,13 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_CODE_PERMISSIONS = 4501
         private const val REQ_CODE_MEDIA_PROJECTION = 4502
+        private const val REQ_CODE_LISTENER_NOTIFICATIONS = 4503
         private const val POLL_INTERVAL_MS = 300L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var viewModel: AudioHubViewModel? = null
-    private var runtimeAdapter: AndroidListenerRuntimeAdapter? = null
+    private var listenerStatusListener: ((ListenerStatus) -> Unit)? = null
     private var pendingPublisherName: String? = null
     private var isRendering = false
 
@@ -115,10 +114,42 @@ class MainActivity : Activity() {
         bindViews()
 
         val settingsStore = SharedPreferencesSettingsStore(this)
-        val adapter = AndroidListenerRuntimeAdapter { latestListenerStatus ->
+        val statusListener: (ListenerStatus) -> Unit = { latestListenerStatus ->
             mainHandler.post { viewModel?.onListenerStatusUpdated(latestListenerStatus) }
         }
-        runtimeAdapter = adapter
+        listenerStatusListener = statusListener
+
+        val listenerGateway = object : ListenerGateway {
+            override fun status(): ListenerStatus = ListenerPlaybackService.getStatus()
+
+            override fun bufferStats(): JitterBufferStats = ListenerPlaybackService.getBufferStats()
+
+            override fun setBufferProfile(profile: BufferProfile) {
+                ListenerPlaybackService.setBufferProfile(profile)
+            }
+
+            override fun setAutoReconnect(enabled: Boolean) {
+                ListenerPlaybackService.setAutoReconnect(enabled)
+            }
+
+            override fun setVolume(volume: Float) {
+                ListenerPlaybackService.setVolume(volume)
+            }
+
+            override fun connect(host: String, tcpPort: Int, autoReconnect: Boolean) {
+                ensureListenerNotificationPermission()
+                ListenerPlaybackService.connect(
+                    context = this@MainActivity,
+                    host = host,
+                    tcpPort = tcpPort,
+                    autoReconnect = autoReconnect,
+                )
+            }
+
+            override fun disconnect() {
+                ListenerPlaybackService.disconnect()
+            }
+        }
 
         val broadcastGateway = object : BroadcastGateway {
             override fun status(): PublisherStatus = AudioCaptureService.getStatus()
@@ -136,7 +167,7 @@ class MainActivity : Activity() {
 
         val vm = AudioHubViewModel(
             settingsStore = settingsStore,
-            listenerGateway = adapter,
+            listenerGateway = listenerGateway,
             broadcastGateway = broadcastGateway,
             discoveryGateway = DiscoveryGateway { discoverWithMulticastLock() },
         )
@@ -145,6 +176,7 @@ class MainActivity : Activity() {
         wireListeners(vm)
         vm.addObserver(uiObserver)
         AudioCaptureService.addStatusListener(publisherStatusListener)
+        ListenerPlaybackService.addStatusListener(statusListener)
 
         if (vm.state.mode == AppMode.LISTEN) {
             vm.refreshDiscovery()
@@ -165,11 +197,21 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(diagnosticPollTask)
         AudioCaptureService.removeStatusListener(publisherStatusListener)
+        listenerStatusListener?.let { ListenerPlaybackService.removeStatusListener(it) }
+        listenerStatusListener = null
         viewModel?.removeObserver(uiObserver)
-        if (isFinishing) {
-            runtimeAdapter?.shutdown()
-        }
         super.onDestroy()
+    }
+
+    private fun ensureListenerNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_CODE_LISTENER_NOTIFICATIONS,
+            )
+        }
     }
 
     private fun discoverWithMulticastLock(): List<DiscoveredPublisher> {
@@ -503,118 +545,4 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Bridges [AudioHubViewModel] to [JitterBuffer], [ListenerClient], and [AudioTrackPlayer].
-     */
-    private class AndroidListenerRuntimeAdapter(
-        private val onStatusChanged: (ListenerStatus) -> Unit,
-    ) : ListenerGateway {
-
-        private val lock = Any()
-
-        @Volatile
-        private var currentProfile: BufferProfile = BufferProfile.STABLE_WIFI
-
-        @Volatile
-        private var autoReconnectEnabled: Boolean = true
-
-        @Volatile
-        private var currentVolume: Float = 1.0f
-
-        @Volatile
-        private var jitterBuffer: JitterBuffer = JitterBuffer(profile = BufferProfile.STABLE_WIFI)
-
-        @Volatile
-        private var client: ListenerClient = ListenerClient(
-            jitterBuffer = jitterBuffer,
-            onStateChanged = onStatusChanged,
-        )
-
-        @Volatile
-        private var player: AudioTrackPlayer = AudioTrackPlayer(
-            jitterBuffer = jitterBuffer,
-            initialVolume = currentVolume,
-        )
-
-        override fun status(): ListenerStatus = client.status()
-
-        override fun bufferStats(): JitterBufferStats = jitterBuffer.stats()
-
-        override fun setBufferProfile(profile: BufferProfile) {
-            synchronized(lock) {
-                if (currentProfile == profile) {
-                    return
-                }
-                val prevStatus = client.status()
-                val wasActive = prevStatus.state != ListenerState.DISCONNECTED &&
-                    prevStatus.state != ListenerState.ERROR
-
-                if (wasActive) {
-                    player.stop()
-                    client.disconnect()
-                }
-
-                currentProfile = profile
-                val nextBuffer = JitterBuffer(profile = profile)
-                val nextClient = ListenerClient(
-                    jitterBuffer = nextBuffer,
-                    onStateChanged = onStatusChanged,
-                ).apply {
-                    setAutoReconnect(autoReconnectEnabled)
-                }
-                val nextPlayer = AudioTrackPlayer(
-                    jitterBuffer = nextBuffer,
-                    initialVolume = currentVolume,
-                )
-
-                jitterBuffer = nextBuffer
-                client = nextClient
-                player = nextPlayer
-
-                if (wasActive && prevStatus.host.isNotBlank()) {
-                    nextPlayer.start()
-                    nextClient.connect(
-                        host = prevStatus.host,
-                        tcpPort = prevStatus.tcpPort,
-                        autoReconnect = autoReconnectEnabled,
-                    )
-                }
-            }
-        }
-
-        override fun setAutoReconnect(enabled: Boolean) {
-            synchronized(lock) {
-                autoReconnectEnabled = enabled
-                client.setAutoReconnect(enabled)
-            }
-        }
-
-        override fun setVolume(volume: Float) {
-            synchronized(lock) {
-                val clamped = volume.coerceIn(0.0f, 2.0f)
-                currentVolume = clamped
-                player.volume = clamped
-            }
-        }
-
-        override fun connect(host: String, tcpPort: Int, autoReconnect: Boolean) {
-            synchronized(lock) {
-                autoReconnectEnabled = autoReconnect
-                player.volume = currentVolume
-                player.start()
-                client.connect(host = host, tcpPort = tcpPort, autoReconnect = autoReconnect)
-            }
-        }
-
-        override fun disconnect() {
-            synchronized(lock) {
-                client.disconnect()
-                player.stop()
-            }
-        }
-
-        fun shutdown() {
-            disconnect()
-        }
-    }
 }

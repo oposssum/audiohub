@@ -32,6 +32,7 @@ Automated JVM unit tests cover:
 - Wi-Fi/LAN IPv4 interface selection (`NetworkUtilsTest.kt`).
 - Kotlin `JitterBuffer` pre-buffer gating, `uint32` sequence wraparound, loss accounting, drift compensation, and `ListenerClient` state transitions (`JitterBufferTest.kt`, `ListenerClientTest.kt`).
 - `AudioHubViewModel` mode exclusivity, validation, and `UserSettings` persistence (`AudioHubViewModelTest.kt`, `AppPreferencesTest.kt`).
+- Listener foreground-service lifetime policy for active, reconnecting, disconnected, and terminal-error states (`ListenerPlaybackPolicyTest.kt`).
 
 ---
 
@@ -59,3 +60,6 @@ Use the packaged release artifacts (`windows/dist/AudioHub.exe` and `android/dis
   - Run a continuous 30-minute stream over Wi-Fi; confirm bounded memory usage, stable jitter buffer depth (no periodic audio clicks or progressive lag buildup), and brief silence substitution under packet loss.
 - [ ] **7. End-to-End Latency Target:**
   - Verify subjective/measured capture-to-output latency across both buffer profiles (`Low Latency ~45 ms` and `Stable Wi-Fi ~100 ms`), confirming total end-to-end latency stays well under `300 ms`.
+- [ ] **8. Android Screen-Off Streaming:**
+  - Start an Android Listener session and turn the screen off for 10+ minutes; confirm playback continues without reconnecting and toggling the screen does not interrupt audio.
+  - Start an Android Publisher broadcast and turn the screen off; confirm it keeps serving connected Listeners. Disconnect the Listener and verify locks/notification are released promptly.
