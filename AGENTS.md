@@ -36,6 +36,15 @@ Version source locations (update every listed location for the affected app):
 - **Android:** `android/app/build.gradle.kts` → `android.defaultConfig.versionName` (display/package version shown next to the app title) and `versionCode` (monotonic integer; increment on every version change).
 - **Windows:** `windows/pyproject.toml` → `[project].version` and `windows/src/audio_hub/__init__.py` → `__version__` (shown in the window title). Keep both values identical.
 
+### Release Tagging & Artifact Naming
+Because the Android and Windows applications are versioned and released independently, release tags MUST be platform-prefixed:
+- Android tags: `android-vX.Y.Z` (e.g., `android-v1.0.0`)
+- Windows tags: `windows-vX.Y.Z` (e.g., `windows-v1.0.0`)
+
+Generated release assets MUST follow explicit platform-prefixed naming conventions:
+- Windows artifact: `AudioHub-Windows-v1.0.0.exe` (or zipped bundle/installer if applicable)
+- Android artifact: `AudioHub-Android-v1.0.0-debug.apk` / `AudioHub-Android-v1.0.0-release.apk`
+
 ## Brainstorm Gate Triggers
 Before writing implementation code, always align on contracts, message schemas, state transitions, and edge cases when modifying:
 - `shared/protocol/*`
