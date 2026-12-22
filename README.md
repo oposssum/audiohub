@@ -23,8 +23,7 @@ audiohub/
 │       └── test_vectors.md    # Cross-platform protocol test vectors
 ├── docs/
 │   ├── architecture.md        # System architecture, modules, and threading model
-│   ├── network-firewall.md    # LAN requirements and Windows Defender Firewall configuration
-│   └── testing.md             # Automated test commands and hardware acceptance checklist
+│   └── network-firewall.md    # LAN requirements and Windows Defender Firewall configuration
 ├── android/                   # Android application (Kotlin, API 29+): Broadcast + Listen
 │   └── scripts/build_apk.ps1  # PowerShell APK packaging script
 └── windows/                   # Windows application (Python 3.12+): Broadcast + Listen
