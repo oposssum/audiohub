@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'windows-v*'
+      - 'android-v*'
+
+jobs:
+  release-windows:
+    if: startsWith(github.ref, 'refs/tags/windows-v')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Windows Executable
+        shell: powershell
+        run: |
+          pwsh -File windows/scripts/build_exe.ps1
+
+      - name: Extract Tag Name
+        id: tag
+        shell: bash
+        run: echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Rename Artifact
+        shell: powershell
+        run: |
+          $version = "${{ steps.tag.outputs.TAG_NAME }}".Replace("windows-v", "")
+          Copy-Item "windows/dist/AudioHub.exe" "windows/dist/AudioHub-Windows-v$version.exe"
+
+      - name: Create GitHub Release and Upload Asset
+        uses: softprops/action-gh-release@v1
+        with:
+          files: windows/dist/AudioHub-Windows-v*.exe
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-android:
+    if: startsWith(github.ref, 'refs/tags/android-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Decode Release Keystore
+        run: |
+          echo "${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}" | base64 --decode > android/app/release-key.jks
+
+      - name: Build Android Release APK
+        working-directory: ./android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+        env:
+          ANDROID_RELEASE_STORE_FILE: "release-key.jks"
+          ANDROID_RELEASE_STORE_PASSWORD: "${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}"
+          ANDROID_RELEASE_KEY_ALIAS: "${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}"
+          ANDROID_RELEASE_KEY_PASSWORD: "${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}"
+
+      - name: Extract Tag Name
+        id: tag
+        run: echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Rename and Move Artifact
+        run: |
+          version="${{ steps.tag.outputs.TAG_NAME }}"
+          version_num="${version#android-v}"
+          mkdir -p android/dist
+          cp android/app/build/outputs/apk/release/app-release.apk android/dist/AudioHub-Android-v$version_num-release.apk
+
+      - name: Create GitHub Release and Upload Asset
+        uses: softprops/action-gh-release@v1
+        with:
+          files: android/dist/AudioHub-Android-v*-release.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
