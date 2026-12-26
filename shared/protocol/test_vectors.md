@@ -15,6 +15,7 @@ All lines terminate with `\n` (`0x0A`) and MUST be `<= 4096` bytes.
     {"type":"HEARTBEAT","counter":1}
     {"type":"LEAVE"}
     {"type":"STREAM_STOP","reason":"publisher_stopped"}
+    {"type":"STREAM_STOP","reason":"publisher_kicked"}
     {"type":"ERROR","code":"unsupported_version","message":"Expected protocol_version 1"}
 
 ### Invalid TCP Control Inputs (Must Raise Protocol Error)

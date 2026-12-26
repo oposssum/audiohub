@@ -89,8 +89,9 @@ Sent on graceful Listener disconnect so the Publisher immediately frees the list
 #### `STREAM_STOP` (Publisher → Listener)
 
     {"type":"STREAM_STOP","reason":"publisher_stopped"}
+    {"type":"STREAM_STOP","reason":"publisher_kicked"}
 
-- `reason` (string, optional): human- or machine-readable stop reason.
+- `reason` (string, optional): human- or machine-readable stop reason. Standard values: `"publisher_stopped"` (publisher is shutting down normally; listener may auto-reconnect if enabled) or `"publisher_kicked"` (publisher explicitly disconnected/kicked the listener; listener MUST NOT auto-reconnect).
 
 #### `ERROR` (Bidirectional)
 
