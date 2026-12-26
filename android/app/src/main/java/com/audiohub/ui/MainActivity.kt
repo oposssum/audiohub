@@ -26,6 +26,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import com.audiohub.R
 import com.audiohub.listener.BufferProfile
+import com.audiohub.service.ConnectedListenerInfo
 import com.audiohub.listener.DiscoveredPublisher
 import com.audiohub.listener.JitterBufferStats
 import com.audiohub.listener.LanDiscoveryClient
@@ -87,10 +88,14 @@ class MainActivity : Activity() {
     private lateinit var publisherNameEditText: EditText
     private lateinit var broadcastEndpointText: TextView
     private lateinit var broadcastListenersText: TextView
+    private lateinit var connectedListenersListView: ListView
+    private lateinit var disconnectSelectedListenerButton: Button
     private lateinit var broadcastToggleButton: Button
     private lateinit var broadcastStatusText: TextView
 
     private lateinit var discoveredAdapter: ArrayAdapter<String>
+    private lateinit var connectedListenersAdapter: ArrayAdapter<String>
+    private var connectedListenersSnapshot: List<ConnectedListenerInfo> = emptyList()
 
     private val publisherStatusListener: (PublisherStatus) -> Unit = { status ->
         mainHandler.post { viewModel?.onPublisherStatusUpdated(status) }
@@ -162,6 +167,10 @@ class MainActivity : Activity() {
             override fun requestStopBroadcast() {
                 pendingPublisherName = null
                 startService(AudioCaptureService.buildStopIntent(this@MainActivity))
+            }
+
+            override fun disconnectListener(clientId: String): Boolean {
+                return AudioCaptureService.disconnectListener(clientId)
             }
         }
 
@@ -271,6 +280,8 @@ class MainActivity : Activity() {
         publisherNameEditText = findViewById(R.id.publisherNameEditText)
         broadcastEndpointText = findViewById(R.id.broadcastEndpointText)
         broadcastListenersText = findViewById(R.id.broadcastListenersText)
+        connectedListenersListView = findViewById(R.id.connectedListenersListView)
+        disconnectSelectedListenerButton = findViewById(R.id.disconnectSelectedListenerButton)
         broadcastToggleButton = findViewById(R.id.broadcastToggleButton)
         broadcastStatusText = findViewById(R.id.broadcastStatusText)
 
@@ -281,6 +292,13 @@ class MainActivity : Activity() {
         )
         discoveredListView.adapter = discoveredAdapter
         discoveredListView.emptyView = discoveredEmptyText
+
+        connectedListenersAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_list_item_1,
+            mutableListOf(),
+        )
+        connectedListenersListView.adapter = connectedListenersAdapter
     }
 
     private fun wireListeners(vm: AudioHubViewModel) {
@@ -338,6 +356,23 @@ class MainActivity : Activity() {
         publisherNameEditText.addTextChangedListener(SimpleTextWatcher { text ->
             if (!isRendering) vm.updatePublisherNameInput(text)
         })
+
+        connectedListenersListView.setOnItemClickListener { _, _, position, _ ->
+            if (position >= 0 && position < connectedListenersSnapshot.size) {
+                val target = connectedListenersSnapshot[position]
+                vm.disconnectListener(target.clientId)
+            }
+        }
+
+        disconnectSelectedListenerButton.setOnClickListener {
+            val pos = connectedListenersListView.checkedItemPosition
+            if (pos != ListView.INVALID_POSITION && pos < connectedListenersSnapshot.size) {
+                val target = connectedListenersSnapshot[pos]
+                vm.disconnectListener(target.clientId)
+            } else if (connectedListenersSnapshot.size == 1) {
+                vm.disconnectListener(connectedListenersSnapshot[0].clientId)
+            }
+        }
 
         broadcastToggleButton.setOnClickListener {
             vm.toggleBroadcast()
@@ -445,6 +480,16 @@ class MainActivity : Activity() {
                 pStatus.listenersCount,
                 pStatus.maxListeners,
             )
+
+            connectedListenersSnapshot = pStatus.listeners
+            val listenerRows = pStatus.listeners.map { s ->
+                val name = s.deviceName ?: s.client ?: "Listener"
+                "$name (${s.peerIp}:${s.udpPort})"
+            }
+            connectedListenersAdapter.clear()
+            connectedListenersAdapter.addAll(listenerRows)
+            connectedListenersAdapter.notifyDataSetChanged()
+
             broadcastToggleButton.setText(
                 if (isBroadcasting) R.string.btn_stop_broadcast else R.string.btn_start_broadcast,
             )

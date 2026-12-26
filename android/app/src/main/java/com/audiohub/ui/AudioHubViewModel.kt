@@ -34,6 +34,7 @@ interface BroadcastGateway {
     fun status(): PublisherStatus
     fun requestStartBroadcast(publisherName: String)
     fun requestStopBroadcast()
+    fun disconnectListener(clientId: String): Boolean
 }
 
 /** Immutable UI snapshot rendered by [MainActivity]. */
@@ -353,6 +354,18 @@ class AudioHubViewModel(
                     validationMessage = "",
                 ),
             )
+        }
+    }
+
+    fun disconnectListener(clientId: String): Boolean {
+        synchronized(lock) {
+            val result = broadcastGateway.disconnectListener(clientId)
+            updateState(
+                state.copy(
+                    publisherStatus = broadcastGateway.status(),
+                ),
+            )
+            return result
         }
     }
 

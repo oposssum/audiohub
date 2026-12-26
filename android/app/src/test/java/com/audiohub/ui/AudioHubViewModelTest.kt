@@ -133,6 +133,15 @@ class AudioHubViewModelTest {
                 listeners = emptyList(),
             )
         }
+
+        override fun disconnectListener(clientId: String): Boolean {
+            val updated = currentStatus.listeners.filterNot { it.clientId == clientId }
+            currentStatus = currentStatus.copy(
+                listenersCount = updated.size,
+                listeners = updated,
+            )
+            return true
+        }
     }
 
     @Test

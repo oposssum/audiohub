@@ -68,9 +68,14 @@ class AudioCaptureService : Service() {
         )
 
         private val statusListeners = CopyOnWriteArraySet<(PublisherStatus) -> Unit>()
+        private var activeEngine: PublisherEngine? = null
 
         /** Returns the latest thread-safe Publisher status snapshot. */
         fun getStatus(): PublisherStatus = currentStatus
+
+        fun disconnectListener(clientId: String): Boolean {
+            return activeEngine?.disconnectListener(clientId) ?: false
+        }
 
         /** Registers a listener notified immediately with the current status and on every update. */
         fun addStatusListener(listener: (PublisherStatus) -> Unit) {
@@ -230,6 +235,7 @@ class AudioCaptureService : Service() {
             )
             engine.start()
             publisherEngine = engine
+            activeEngine = engine
 
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -316,6 +322,7 @@ class AudioCaptureService : Service() {
 
     private fun cleanupResources() {
         capturing.set(false)
+        activeEngine = null
 
         val record = audioRecord
         audioRecord = null

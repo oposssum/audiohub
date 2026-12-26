@@ -294,6 +294,20 @@
                 android:layout_marginTop="6dp"
                 android:textSize="15sp" />
 
+            <ListView
+                android:id="@+id/connectedListenersListView"
+                android:layout_width="match_parent"
+                android:layout_height="110dp"
+                android:layout_marginTop="6dp"
+                android:background="#181818" />
+
+            <Button
+                android:id="@+id/disconnectSelectedListenerButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Disconnect Selected Listener" />
+
             <Button
                 android:id="@+id/broadcastToggleButton"
                 android:layout_width="match_parent"
