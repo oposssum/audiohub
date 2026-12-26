@@ -835,8 +835,12 @@ class AudioHubApp:
     def _kick_selected_listener(self) -> None:
         selection = self._listeners_listbox.curselection()
         if not selection:
-            return
-        idx = selection[0]
+            if self._listeners_listbox.size() == 1 and len(self._connected_listeners_map) == 1:
+                idx = 0
+            else:
+                return
+        else:
+            idx = int(selection[0])
         if idx < 0 or idx >= len(self._connected_listeners_map):
             return
         target = self._connected_listeners_map[idx]
