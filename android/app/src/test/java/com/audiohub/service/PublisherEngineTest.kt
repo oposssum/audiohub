@@ -334,7 +334,7 @@ class PublisherEngineTest {
         // Listener should receive STREAM_STOP and socket should be closed
         val msg = readControlLine(input)
         assertTrue("Expected StreamStop, got $msg", msg is ControlMessage.StreamStop)
-        assertEquals("publisher_stopped", (msg as ControlMessage.StreamStop).reason)
+        assertEquals("publisher_kicked", (msg as ControlMessage.StreamStop).reason)
 
         waitUntil(timeoutMs = 1_000) { srv.status().listenersCount == 0 }
         assertEquals(0, srv.status().listenersCount)

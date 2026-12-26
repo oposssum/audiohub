@@ -396,7 +396,7 @@ class PublisherEngine(
             return false
         }
         val session = sessions.remove(cleanId) ?: return false
-        val stopWire = ProtocolCodec.encodeControl(ControlMessage.StreamStop(reason = "publisher_stopped"))
+        val stopWire = ProtocolCodec.encodeControl(ControlMessage.StreamStop(reason = "publisher_kicked"))
         Thread({
             try {
                 sendControlBytes(session, stopWire)
@@ -411,7 +411,7 @@ class PublisherEngine(
             start()
         }
         emitStatus()
-        AppLog.i(TAG, "Explicitly disconnected listener: $cleanId")
+        AppLog.i(TAG, "Explicitly kicked/disconnected listener: $cleanId")
         return true
     }
 

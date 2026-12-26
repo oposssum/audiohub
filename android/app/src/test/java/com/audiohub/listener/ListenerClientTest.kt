@@ -447,6 +447,37 @@ class ListenerClientTest {
     }
 
     @Test
+    fun streamStopWithPublisherKickedReasonDisablesAutoReconnect() {
+        val server = MockPublisherServer(publisherName = "Workstation")
+        server.start()
+
+        val jb = JitterBuffer(targetFrames = 2, maxFrames = 10)
+        val client = ListenerClient(
+            jitterBuffer = jb,
+            heartbeatIntervalMs = 500L,
+            connectionTimeoutMs = 2_000L,
+            initialReconnectDelayMs = 60L,
+            maxReconnectDelayMs = 200L,
+        )
+
+        try {
+            client.connect("127.0.0.1", server.tcpPort, autoReconnect = true)
+            assertTrue(server.handshakeLatch.await(2, TimeUnit.SECONDS))
+            waitForCondition(1_000L) { client.status().state == ListenerState.CONNECTED }
+            assertTrue(client.status().autoReconnect)
+
+            // Publisher sends STREAM_STOP with reason = "publisher_kicked"
+            server.sendStreamStop("publisher_kicked")
+            waitForCondition(1_000L) { client.status().state == ListenerState.DISCONNECTED }
+            // Auto-reconnect must be disabled so it doesn't reconnect back
+            assertFalse(client.status().autoReconnect)
+        } finally {
+            client.disconnect()
+            server.stop()
+        }
+    }
+
+    @Test
     fun silenceTimeoutDisconnectsStalePublisher() {
         val server = MockPublisherServer()
         server.start()

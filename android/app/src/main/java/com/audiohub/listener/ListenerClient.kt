@@ -106,6 +106,9 @@ class ListenerClient(
     private var autoReconnectEnabled: Boolean = false
 
     @Volatile
+    private var lastStreamStopReason: String? = null
+
+    @Volatile
     private var lastError: String = ""
 
     @Volatile
@@ -231,10 +234,15 @@ class ListenerClient(
             }
 
             try {
+                lastStreamStopReason = null
                 runSingleSession(gen, host, tcpPort)
                 // Clean remote termination (e.g., STREAM_STOP)
                 if (!isCurrentSession(gen)) {
                     return
+                }
+                val stopReason = lastStreamStopReason
+                if (stopReason == "publisher_kicked") {
+                    autoReconnectEnabled = false
                 }
                 if (!autoReconnectEnabled) {
                     jitterBuffer.reset()
@@ -421,7 +429,9 @@ class ListenerClient(
                 when (msg) {
                     is ControlMessage.Heartbeat -> Unit
                     is ControlMessage.StreamStop -> {
-                        AppLog.i(TAG, "Received STREAM_STOP: ${msg.reason ?: "stopped"}")
+                        val reason = msg.reason ?: "stopped"
+                        AppLog.i(TAG, "Received STREAM_STOP: $reason")
+                        lastStreamStopReason = reason
                         return
                     }
                     is ControlMessage.Error -> {
