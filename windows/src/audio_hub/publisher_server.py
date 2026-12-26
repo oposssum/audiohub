@@ -557,6 +557,25 @@ class PublisherServer:
 
         self._notify_state(PublisherState.IDLE, "Publisher stopped")
 
+    def disconnect_listener(self, client_id: str) -> bool:
+        """Explicitly disconnect/kick a connected listener by its client ID.
+
+        Sends STREAM_STOP over TCP and closes the client socket to free the listener slot.
+        """
+        clean_id = client_id.strip()
+        if not clean_id:
+            return False
+
+        with self._lock:
+            session = self._listeners.pop(clean_id, None)
+            if session is None:
+                return False
+            updated_snapshots = self._snapshot_listeners_locked()
+
+        self._notify_listeners(updated_snapshots)
+        asyncio.create_task(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
+        return True
+
     def publish_frame(self, pcm_payload: bytes) -> int:
         """Encode and transmit one PCM frame via non-blocking UDP unicast to all listeners."""
         payload_len = len(pcm_payload)

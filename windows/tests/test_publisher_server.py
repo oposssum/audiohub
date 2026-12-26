@@ -250,6 +250,49 @@ def test_publisher_evicts_silent_client_on_heartbeat_timeout() -> None:
     asyncio.run(_run())
 
 
+def test_publisher_disconnect_listener_sends_stream_stop_and_reclaims_slot() -> None:
+    async def _run() -> None:
+        server = PublisherServer(
+            publisher_name="StudioPC",
+            bind_host="127.0.0.1",
+            tcp_port=0,
+            discovery_port=0,
+        )
+        await server.start()
+        client_id = str(uuid.uuid4())
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", server.tcp_port, limit=MAX_CONTROL_LINE
+        )
+        try:
+            writer.write(encode_control(make_hello(client="test", device_name="KickClient")))
+            writer.write(encode_control(make_join(uuid.UUID(client_id), 54000)))
+            await writer.drain()
+            accept = decode_control(await asyncio.wait_for(reader.readline(), timeout=1.0))
+            assert accept["type"] == "JOIN_ACCEPT"
+            assert server.listeners_count == 1
+
+            # Explicitly disconnect listener via server method
+            assert server.disconnect_listener(client_id) is True
+
+            # Client should receive STREAM_STOP
+            msg = decode_control(await asyncio.wait_for(reader.readline(), timeout=1.0))
+            assert msg["type"] == "STREAM_STOP"
+            assert msg["reason"] == "publisher_stopped"
+
+            await _wait_until(lambda: server.listeners_count == 0)
+            assert server.listeners_count == 0
+
+            # Disconnecting non-existent client returns False
+            assert server.disconnect_listener("non-existent") is False
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
+            await server.stop()
+
+    asyncio.run(_run())
+
+
 def test_publisher_media_fanout_and_end_to_end_listener_client_integration() -> None:
     async def _run() -> None:
         loop = asyncio.get_running_loop()
