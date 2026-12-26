@@ -573,15 +573,23 @@ class PublisherServer:
             updated_snapshots = self._snapshot_listeners_locked()
 
         self._notify_listeners(updated_snapshots)
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(
                 self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))),
                 loop,
             )
         else:
-            with contextlib.suppress(Exception):
-                asyncio.run(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
+            bridge = getattr(self, "_bridge", None)
+            if bridge is not None:
+                bridge.submit(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
+            else:
+                with contextlib.suppress(Exception):
+                    asyncio.run(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
         return True
 
     def publish_frame(self, pcm_payload: bytes) -> int:
