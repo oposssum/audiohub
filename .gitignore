@@ -34,6 +34,7 @@ windows/*.log
 **/.gradle/
 android/build/
 android/app/build/
+android/dist
 **/local.properties
 *.apk
 *.aab
@@ -41,6 +42,7 @@ android/app/build/
 *.aab.zip
 *.jks
 *.keystore
+*.idsig
 
 # Generated Android/Gradle reports
 **/captures/
@@ -97,3 +99,4 @@ credentials/
 node_modules/
 .claude
 BACKLOG.md
+.opencode/
