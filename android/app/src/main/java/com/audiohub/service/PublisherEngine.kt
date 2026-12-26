@@ -387,6 +387,24 @@ class PublisherEngine(
     }
 
     /**
+     * Explicitly disconnects/kicks a connected listener by its client ID.
+     * Sends `STREAM_STOP` over TCP and closes the client socket to free the listener slot.
+     */
+    fun disconnectListener(clientId: String): Boolean {
+        val cleanId = clientId.trim()
+        if (cleanId.isEmpty()) {
+            return false
+        }
+        val session = sessions.remove(cleanId) ?: return false
+        val stopWire = ProtocolCodec.encodeControl(ControlMessage.StreamStop(reason = "publisher_stopped"))
+        sendControlBytes(session, stopWire)
+        closeSessionSocket(session)
+        emitStatus()
+        AppLog.i(TAG, "Explicitly disconnected listener: $cleanId")
+        return true
+    }
+
+    /**
      * Enqueues a captured 5 ms PCM frame (`960` bytes) for asynchronous UDP transmission.
      *
      * Never blocks the caller: if the bounded queue is full, drops the oldest queued frame so the

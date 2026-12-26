@@ -320,6 +320,27 @@ class PublisherEngineTest {
     }
 
     @Test
+    fun disconnectListener_sendsStreamStopAndClosesClientSocket() {
+        val srv = startTestEngine(publisherName = "Pixel 7")
+        val clientId = UUID.randomUUID()
+        val (tcp, _) = connectListener(srv.tcpPort, clientId = clientId)
+        val input = BufferedInputStream(tcp.getInputStream())
+        assertTrue(readControlLine(input) is ControlMessage.JoinAccept)
+        assertEquals(1, srv.status().listenersCount)
+
+        // Explicitly disconnect/kick listener
+        assertTrue(srv.disconnectListener(clientId.toString()))
+
+        // Listener should receive STREAM_STOP and socket should be closed
+        val msg = readControlLine(input)
+        assertTrue("Expected StreamStop, got $msg", msg is ControlMessage.StreamStop)
+        assertEquals("publisher_stopped", (msg as ControlMessage.StreamStop).reason)
+
+        waitUntil(timeoutMs = 1_000) { srv.status().listenersCount == 0 }
+        assertEquals(0, srv.status().listenersCount)
+    }
+
+    @Test
     fun enqueueFrame_deliversSequencedMediaPacketsViaDecoupledSenderThread() {
         val srv = startTestEngine()
         val (tcp, udp) = connectListener(srv.tcpPort)
