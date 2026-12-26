@@ -224,6 +224,7 @@ class AudioCaptureService : Service() {
                     publishStatus(latest)
                     if (latest.state == PublisherState.PUBLISHING) {
                         updateNotification(latest.listenersCount, latest.localIp)
+                        handlePowerSavingCapture(record, latest.listenersCount)
                     }
                 },
             )
@@ -255,11 +256,35 @@ class AudioCaptureService : Service() {
         }
     }
 
+    private fun handlePowerSavingCapture(record: AudioRecord, listenersCount: Int) {
+        runCatching {
+            if (listenersCount == 0) {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop()
+                    AppLog.i(TAG, "AudioPlaybackCapture paused (0 listeners)")
+                }
+            } else {
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    record.startRecording()
+                    AppLog.i(TAG, "AudioPlaybackCapture resumed ($listenersCount listeners connected)")
+                }
+            }
+        }
+    }
+
     private fun runAudioCaptureLoop(record: AudioRecord, engine: PublisherEngine) {
         val frameBuffer = ByteArray(ProtocolConstants.PAYLOAD_BYTES)
         while (capturing.get() && !Thread.currentThread().isInterrupted) {
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                try {
+                    Thread.sleep(50L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
             var offset = 0
-            while (offset < frameBuffer.size && capturing.get()) {
+            while (offset < frameBuffer.size && capturing.get() && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(
                     frameBuffer,
                     offset,
@@ -269,12 +294,15 @@ class AudioCaptureService : Service() {
                 if (read > 0) {
                     offset += read
                 } else if (read < 0) {
-                    AppLog.e(TAG, "AudioRecord.read returned error code: $read")
-                    capturing.set(false)
+                    try {
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     break
                 }
             }
-            if (offset == frameBuffer.size && capturing.get()) {
+            if (offset == frameBuffer.size && capturing.get() && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 engine.enqueueFrame(frameBuffer)
             }
         }

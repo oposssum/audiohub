@@ -19,6 +19,7 @@ class AppPreferencesTest {
         assertEquals(BufferProfile.STABLE_WIFI, defaults.bufferProfile)
         assertTrue(defaults.autoReconnect)
         assertEquals(1.0f, defaults.volume, 0.0001f)
+        assertTrue(defaults.powerSavingMode)
 
         val sanitized = UserSettings.sanitized(
             modeName = "INVALID_MODE",
@@ -54,6 +55,7 @@ class AppPreferencesTest {
             bufferProfile = BufferProfile.LOW_LATENCY,
             autoReconnect = false,
             volume = 1.45f,
+            powerSavingMode = false,
         )
         store.save(updated)
 

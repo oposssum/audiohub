@@ -118,6 +118,7 @@ class PublisherEngine(
         val connectedAtMs: Long,
         @Volatile var lastSeenMs: Long,
         val closed: AtomicBoolean = AtomicBoolean(false),
+        val inetAddress: InetAddress = InetAddress.getByName(peerIp),
     )
 
     private val configuredTcpPort: Int = tcpPort
@@ -705,8 +706,7 @@ class PublisherEngine(
                     continue
                 }
                 try {
-                    val targetAddr = InetAddress.getByName(session.peerIp)
-                    udpMediaSock.send(DatagramPacket(datagramBytes, datagramBytes.size, targetAddr, session.udpPort))
+                    udpMediaSock.send(DatagramPacket(datagramBytes, datagramBytes.size, session.inetAddress, session.udpPort))
                     sentCount++
                 } catch (_: IOException) {
                     // Never allow a single unreachable listener to disrupt other listeners or capture

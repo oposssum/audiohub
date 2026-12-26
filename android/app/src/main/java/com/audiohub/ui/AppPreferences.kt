@@ -21,6 +21,7 @@ data class UserSettings(
     val bufferProfile: BufferProfile,
     val autoReconnect: Boolean,
     val volume: Float,
+    val powerSavingMode: Boolean,
 ) {
     companion object {
         const val MIN_VOLUME: Float = 0.0f
@@ -38,6 +39,7 @@ data class UserSettings(
                 bufferProfile = BufferProfile.STABLE_WIFI,
                 autoReconnect = true,
                 volume = 1.0f,
+                powerSavingMode = true,
             )
         }
 
@@ -50,6 +52,7 @@ data class UserSettings(
             bufferProfileName: String?,
             autoReconnect: Boolean,
             volume: Float,
+            powerSavingMode: Boolean = true,
         ): UserSettings {
             val resolvedMode = modeName
                 ?.trim()
@@ -87,6 +90,7 @@ data class UserSettings(
                 bufferProfile = resolvedProfile,
                 autoReconnect = autoReconnect,
                 volume = resolvedVolume,
+                powerSavingMode = powerSavingMode,
             )
         }
     }
@@ -127,6 +131,7 @@ class SharedPreferencesSettingsStore(
         private const val KEY_BUFFER_PROFILE = "buffer_profile"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_VOLUME = "volume"
+        private const val KEY_POWER_SAVING_MODE = "power_saving_mode"
     }
 
     private val prefs: SharedPreferences =
@@ -142,6 +147,7 @@ class SharedPreferencesSettingsStore(
             bufferProfileName = prefs.getString(KEY_BUFFER_PROFILE, null),
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             volume = prefs.getFloat(KEY_VOLUME, 1.0f),
+            powerSavingMode = prefs.getBoolean(KEY_POWER_SAVING_MODE, true),
         )
     }
 
@@ -154,6 +160,7 @@ class SharedPreferencesSettingsStore(
             .putString(KEY_BUFFER_PROFILE, settings.bufferProfile.name)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnect)
             .putFloat(KEY_VOLUME, settings.volume)
+            .putBoolean(KEY_POWER_SAVING_MODE, settings.powerSavingMode)
             .apply()
     }
 }
