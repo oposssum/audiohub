@@ -687,6 +687,7 @@ class AudioHubApp:
             return
 
         self._publisher_server = server
+        server._bridge = self._bridge
         self._audio_capture = capture
         self._broadcasting = True
         self.broadcast_button_var.set("Stop Broadcast")
