@@ -580,16 +580,16 @@ class PublisherServer:
 
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))),
+                self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_kicked"))),
                 loop,
             )
         else:
             bridge = getattr(self, "_bridge", None)
             if bridge is not None:
-                bridge.submit(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
+                bridge.submit(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_kicked"))))
             else:
                 with contextlib.suppress(Exception):
-                    asyncio.run(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_stopped"))))
+                    asyncio.run(self._send_and_close_session(session, encode_control(make_stream_stop(reason="publisher_kicked"))))
         return True
 
     def publish_frame(self, pcm_payload: bytes) -> int:

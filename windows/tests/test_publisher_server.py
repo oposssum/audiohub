@@ -277,7 +277,7 @@ def test_publisher_disconnect_listener_sends_stream_stop_and_reclaims_slot() -> 
             # Client should receive STREAM_STOP
             msg = decode_control(await asyncio.wait_for(reader.readline(), timeout=1.0))
             assert msg["type"] == "STREAM_STOP"
-            assert msg["reason"] == "publisher_stopped"
+            assert msg["reason"] == "publisher_kicked"
 
             await _wait_until(lambda: server.listeners_count == 0)
             assert server.listeners_count == 0
