@@ -580,6 +580,10 @@ class ListenerClient:
                 if msg_type == "HEARTBEAT":
                     continue
                 if msg_type == "STREAM_STOP":
+                    reason = msg.get("reason")
+                    if reason == "publisher_kicked":
+                        with self._lock:
+                            self._auto_reconnect = False
                     return True
                 if msg_type == "ERROR":
                     raise ListenerError(str(msg["message"]), code=str(msg["code"]))
