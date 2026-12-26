@@ -372,6 +372,23 @@ class AudioHubApp:
             row=1, column=1, sticky=tk.W, pady=3
         )
 
+        ttk.Label(info_box, text="Connected Listeners:").grid(row=2, column=0, sticky=tk.W, pady=3, padx=(0, 6))
+        
+        listeners_frame = ttk.Frame(info_box)
+        listeners_frame.grid(row=2, column=1, sticky=tk.EW, pady=3)
+        listeners_frame.columnconfigure(0, weight=1)
+
+        self._listeners_listbox = tk.Listbox(listeners_frame, height=3, exportselection=False)
+        self._listeners_listbox.grid(row=0, column=0, sticky=tk.EW, pady=(0, 4))
+        self._connected_listeners_map: list[ConnectedListenerInfo] = []
+
+        self._kick_btn = ttk.Button(
+            listeners_frame,
+            text="Disconnect Selected Listener",
+            command=self._kick_selected_listener,
+        )
+        self._kick_btn.grid(row=1, column=0, sticky=tk.EW)
+
         self._broadcast_btn = ttk.Button(
             panel,
             textvariable=self.broadcast_button_var,
@@ -803,10 +820,29 @@ class AudioHubApp:
         )
 
     def _on_publisher_listeners_change(self, listeners: tuple[ConnectedListenerInfo, ...]) -> None:
+        self._schedule_ui(lambda: self._apply_connected_listeners(listeners))
+
+    def _apply_connected_listeners(self, listeners: tuple[ConnectedListenerInfo, ...]) -> None:
+        self._connected_listeners_map = list(listeners)
+        self._listeners_listbox.delete(0, tk.END)
+        for s in listeners:
+            name = s.device_name or s.client or "Listener"
+            label = f"{name} ({s.peer_ip}:{s.udp_port})"
+            self._listeners_listbox.insert(tk.END, label)
         count = len(listeners)
-        self._schedule_ui(
-            lambda: self.listeners_count_var.set(f"Listeners: {count}/{MAX_LISTENERS}")
-        )
+        self.listeners_count_var.set(f"Listeners: {count}/{MAX_LISTENERS}")
+
+    def _kick_selected_listener(self) -> None:
+        selection = self._listeners_listbox.curselection()
+        if not selection:
+            return
+        idx = selection[0]
+        if idx < 0 or idx >= len(self._connected_listeners_map):
+            return
+        target = self._connected_listeners_map[idx]
+        server = self._publisher_server
+        if server is not None:
+            server.disconnect_listener(target.client_id)
 
     def _on_capture_device_disconnected(self, reason: str) -> None:
         def _stop_on_disconnect() -> None:
@@ -849,7 +885,7 @@ class AudioHubApp:
         elif self._broadcasting and self._publisher_server is not None and self._audio_capture is not None:
             srv = self._publisher_server.status()
             cap = self._audio_capture.stats()
-            self.listeners_count_var.set(f"Listeners: {srv.listeners_count}/{srv.max_listeners}")
+            self._apply_connected_listeners(srv.listeners)
             self.broadcast_status_var.set(
                 f"Broadcasting ({cap.device_name or 'Default'}) | Frames: {cap.frames_emitted} | Packets: {srv.packets_sent}"
             )
