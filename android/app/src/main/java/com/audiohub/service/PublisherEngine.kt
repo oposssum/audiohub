@@ -397,8 +397,19 @@ class PublisherEngine(
         }
         val session = sessions.remove(cleanId) ?: return false
         val stopWire = ProtocolCodec.encodeControl(ControlMessage.StreamStop(reason = "publisher_stopped"))
-        sendControlBytes(session, stopWire)
-        closeSessionSocket(session)
+        Thread({
+            try {
+                sendControlBytes(session, stopWire)
+                Thread.sleep(75L)
+            } catch (_: InterruptedException) {
+                // Ignore
+            } finally {
+                closeSessionSocket(session)
+            }
+        }, "audiohub-pub-kick-$cleanId").apply {
+            isDaemon = true
+            start()
+        }
         emitStatus()
         AppLog.i(TAG, "Explicitly disconnected listener: $cleanId")
         return true
