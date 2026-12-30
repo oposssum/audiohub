@@ -46,6 +46,7 @@ from audio_hub.publisher_server import (
     get_local_lan_ip,
 )
 from audio_hub.settings import AppMode, load_settings, save_settings
+from audio_hub.tray import SystemTrayIcon
 
 _SYSTEM_DEFAULT_OUTPUT_LABEL = "System Default"
 _SYSTEM_DEFAULT_CAPTURE_LABEL = "System Default (WASAPI Loopback)"
@@ -125,6 +126,7 @@ class AudioHubApp:
         sd_module: Any | None = None,
         discover_fn: Callable[..., Coroutine[Any, Any, list[DiscoveredPublisher]]] = discover_publishers,
         server_factory: Callable[..., PublisherServer] = PublisherServer,
+        tray_factory: Callable[..., Any] | None = None,
         poll_interval_ms: int = 250,
     ) -> None:
         self._root = root
@@ -132,6 +134,7 @@ class AudioHubApp:
         self._sd_module = sd_module
         self._discover_fn = discover_fn
         self._server_factory = server_factory
+        self._tray_factory = tray_factory
         self._poll_interval_ms = poll_interval_ms
 
         self._settings = load_settings(self._config_path)
@@ -139,6 +142,9 @@ class AudioHubApp:
         self._bridge.start()
 
         self._shutting_down = False
+        self._in_tray = False
+        self._tray: Any | None = None
+        self._tray_active = False
         self._poll_after_id: str | None = None
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
 
@@ -187,6 +193,7 @@ class AudioHubApp:
         self.broadcast_status_var = tk.StringVar(value="Idle — ready to stream system audio")
 
         self._configure_window()
+        self._init_tray()
         self._build_layout()
         self._populate_audio_devices()
         self._apply_mode_visibility(self._settings.mode)
@@ -212,6 +219,14 @@ class AudioHubApp:
     def is_broadcasting(self) -> bool:
         return self._broadcasting
 
+    @property
+    def is_in_tray(self) -> bool:
+        return self._in_tray
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
+
     def _build_listener_client(self) -> ListenerClient:
         return ListenerClient(
             self._jitter_buffer,
@@ -223,7 +238,47 @@ class AudioHubApp:
         self._root.title(f"AudioHub v{__version__}")
         self._root.minsize(460, 470)
         self._root.resizable(True, True)
-        self._root.protocol("WM_DELETE_WINDOW", self.shutdown)
+        self._root.protocol("WM_DELETE_WINDOW", self.minimize_to_tray)
+
+    def _init_tray(self) -> None:
+        if self._tray_factory is None:
+            return
+        try:
+            tray = self._tray_factory(
+                tooltip=f"AudioHub v{__version__}",
+                on_restore=lambda: self._schedule_ui(self.restore_from_tray),
+                on_quit=lambda: self._schedule_ui(self.shutdown),
+            )
+            if tray.start():
+                self._tray = tray
+                self._tray_active = True
+            else:
+                self._tray = None
+                self._tray_active = False
+        except Exception:
+            self._tray = None
+            self._tray_active = False
+
+    def minimize_to_tray(self) -> None:
+        """Hide the main window into the system tray while keeping audio/network active."""
+        if self._shutting_down:
+            return
+        if not self._tray_active or self._tray is None:
+            self.shutdown()
+            return
+        with contextlib.suppress(tk.TclError):
+            self._root.withdraw()
+        self._in_tray = True
+
+    def restore_from_tray(self) -> None:
+        """Restore the main window from the system tray onto the foreground."""
+        if self._shutting_down:
+            return
+        self._in_tray = False
+        with contextlib.suppress(tk.TclError):
+            self._root.deiconify()
+            self._root.lift()
+            self._root.focus_force()
 
     def _build_layout(self) -> None:
         outer = ttk.Frame(self._root, padding=12)
@@ -916,6 +971,14 @@ class AudioHubApp:
                 self._root.after_cancel(self._poll_after_id)
             self._poll_after_id = None
 
+        if self._tray is not None:
+            tray = self._tray
+            self._tray = None
+            self._tray_active = False
+            with contextlib.suppress(Exception):
+                tray.stop()
+        self._in_tray = False
+
         while True:
             try:
                 self._ui_queue.get_nowait()
@@ -953,6 +1016,6 @@ class AudioHubApp:
 def run_gui(*, config_path: Path | None = None) -> int:
     """Create the root Tkinter window and run the AudioHub event loop."""
     root = tk.Tk()
-    AudioHubApp(root, config_path=config_path)
+    AudioHubApp(root, config_path=config_path, tray_factory=SystemTrayIcon)
     root.mainloop()
     return 0
