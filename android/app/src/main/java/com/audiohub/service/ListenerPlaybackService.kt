@@ -71,7 +71,11 @@ class ListenerPlaybackService : Service() {
         private val statusListeners = CopyOnWriteArraySet<(ListenerStatus) -> Unit>()
 
         /** Returns the latest thread-safe Listener status snapshot. */
-        fun getStatus(): ListenerStatus = currentStatus
+        fun getStatus(): ListenerStatus =
+            ListenerPlaybackPolicy.resolveStatus(
+                cachedStatus = currentStatus,
+                liveStatus = activeInstance?.clientStatus(),
+            )
 
         /** Returns the latest jitter-buffer diagnostics snapshot. */
         fun getBufferStats(): JitterBufferStats =
@@ -389,6 +393,8 @@ class ListenerPlaybackService : Service() {
     private fun changeVolume(volume: Float) {
         player?.volume = volume
     }
+
+    private fun clientStatus(): ListenerStatus? = client?.status()
 
     private fun bufferStats(): JitterBufferStats =
         synchronized(runtimeLock) {

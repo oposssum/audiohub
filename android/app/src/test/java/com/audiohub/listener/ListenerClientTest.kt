@@ -363,8 +363,12 @@ class ListenerClientTest {
             server.sendMediaFrame(sequence = 0L)
             server.sendMediaFrame(sequence = 1L)
             waitForCondition(1_000L) { client.status().state == ListenerState.PLAYING }
+            server.sendMediaFrame(sequence = 2L)
+            server.sendMediaFrame(sequence = 3L)
+            waitForCondition(1_000L) { client.status().packetsReceived == 4L }
+            assertEquals(4L * ProtocolConstants.PAYLOAD_BYTES.toLong(), client.status().bytesReceived)
             assertTrue(jb.ready)
-            assertEquals(2, jb.bufferedFrames)
+            assertEquals(4, jb.bufferedFrames)
 
             // Verify periodic HEARTBEAT sent by Listener
             waitForCondition(1_000L) {
