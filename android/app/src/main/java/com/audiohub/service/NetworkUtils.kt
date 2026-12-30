@@ -43,6 +43,22 @@ object NetworkUtils {
     }
 
     /**
+     * Resolves all active non-loopback, non-cellular, non-VPN LAN IPv4 interfaces ordered by
+     * discovery priority (`wlan`/`wifi`, then hotspot/Ethernet/USB tethering, then other LANs).
+     */
+    fun getLanInterfaces(): List<LanInterfaceInfo> {
+        return selectLanInterfaces(enumerateIpv4Candidates())
+    }
+
+    /**
+     * Returns `true` when the device has an active cellular IPv4 interface (`rmnet`/`ccmni`) and
+     * no active Wi-Fi/Ethernet/hotspot LAN IPv4 interface.
+     */
+    fun isCellularOnly(): Boolean {
+        return isCellularOnly(enumerateIpv4Candidates())
+    }
+
+    /**
      * Resolves the directed IPv4 subnet broadcast address of the preferred active LAN interface,
      * or `null` if unavailable.
      */
@@ -96,6 +112,41 @@ object NetworkUtils {
             localIpv4 = best.ipv4,
             broadcastIpv4 = best.broadcastIpv4,
         )
+    }
+
+    internal fun selectLanInterfaces(candidates: List<InterfaceAddressCandidate>): List<LanInterfaceInfo> {
+        val activeLan = candidates
+            .filter { it.isUp && !it.isLoopback && it.ipv4 != "127.0.0.1" && scoreInterface(it) <= 2 }
+            .sortedBy { scoreInterface(it) }
+        val seen = LinkedHashSet<Pair<String, String?>>()
+        val result = mutableListOf<LanInterfaceInfo>()
+        for (candidate in activeLan) {
+            val key = candidate.ipv4 to candidate.broadcastIpv4
+            if (seen.add(key)) {
+                result.add(
+                    LanInterfaceInfo(
+                        localIpv4 = candidate.ipv4,
+                        broadcastIpv4 = candidate.broadcastIpv4,
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    internal fun isCellularOnly(candidates: List<InterfaceAddressCandidate>): Boolean {
+        val active = candidates.filter { it.isUp && !it.isLoopback && it.ipv4 != "127.0.0.1" }
+        if (active.isEmpty()) {
+            return false
+        }
+        val hasLan = active.any { scoreInterface(it) <= 2 }
+        val hasCellular = active.any { isCellularInterfaceName(it.interfaceName) }
+        return !hasLan && hasCellular
+    }
+
+    private fun isCellularInterfaceName(name: String): Boolean {
+        val lowered = name.lowercase()
+        return lowered.startsWith("rmnet") || lowered.startsWith("ccmni")
     }
 
     internal fun selectPreferredLanIpv4(candidates: List<InterfaceAddressCandidate>): String? {

@@ -184,4 +184,35 @@ class LanDiscoveryClientTest {
         assertEquals(expectedId, discovered.single().streamId)
         assertEquals("Delayed-WiFi-PC", discovered.single().publisherName)
     }
+
+    @Test
+    fun discover_probesAllProvidedLanInterfacesAndDeduplicatesResults() {
+        val streamA = UUID.randomUUID()
+        val streamB = UUID.randomUUID()
+        val responderA = startMockPublisherResponder(streamId = streamA, publisherName = "PC-A")
+        val responderB = startMockPublisherResponder(streamId = streamB, publisherName = "PC-B")
+
+        val lanInterfaces = listOf(
+            com.audiohub.service.NetworkUtils.LanInterfaceInfo(
+                localIpv4 = "127.0.0.1",
+                broadcastIpv4 = "127.0.0.1",
+            ),
+            com.audiohub.service.NetworkUtils.LanInterfaceInfo(
+                localIpv4 = "127.0.0.1",
+                broadcastIpv4 = "127.0.0.1",
+            ),
+        )
+
+        val discovered = LanDiscoveryClient.discover(
+            broadcastAddress = "127.0.0.1",
+            discoveryPort = responderA.localPort,
+            timeoutMs = 200L,
+            retries = 1,
+            lanInterfaces = lanInterfaces,
+        )
+
+        assertEquals(1, discovered.size)
+        assertEquals(streamA, discovered.single().streamId)
+        responderB.close()
+    }
 }

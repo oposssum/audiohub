@@ -65,10 +65,15 @@ class AudioHubViewModel(
     private val broadcastGateway: BroadcastGateway,
     private val discoveryGateway: DiscoveryGateway,
     private val localIpProvider: () -> String = { NetworkUtils.getLocalWifiIpv4() },
+    private val isCellularOnlyProvider: () -> Boolean = { NetworkUtils.isCellularOnly() },
     private val discoveryExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "audiohub-ui-discovery").apply { isDaemon = true }
     },
 ) {
+    companion object {
+        const val CELLULAR_ONLY_WARNING =
+            "Connected only to cellular data. Connect to Wi-Fi to discover local AudioHub publishers."
+    }
     private val lock = Any()
     private val observers = CopyOnWriteArraySet<(AudioHubUiState) -> Unit>()
 
@@ -122,6 +127,7 @@ class AudioHubViewModel(
 
     /** Switches between [AppMode.LISTEN] and [AppMode.BROADCAST], stopping any active opposite session. */
     fun switchMode(targetMode: AppMode) {
+        val shouldRefreshDiscovery: Boolean
         synchronized(lock) {
             if (state.mode == targetMode) {
                 return
@@ -142,6 +148,10 @@ class AudioHubViewModel(
                     validationMessage = "",
                 ),
             )
+            shouldRefreshDiscovery = (targetMode == AppMode.LISTEN)
+        }
+        if (shouldRefreshDiscovery) {
+            refreshDiscovery()
         }
     }
 
@@ -180,6 +190,16 @@ class AudioHubViewModel(
 
     fun refreshDiscovery() {
         synchronized(lock) {
+            if (isCellularOnlyProvider()) {
+                updateState(
+                    state.copy(
+                        discoveredPublishers = emptyList(),
+                        isScanning = false,
+                        validationMessage = CELLULAR_ONLY_WARNING,
+                    ),
+                )
+                return
+            }
             if (state.isScanning) {
                 return
             }

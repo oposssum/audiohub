@@ -47,6 +47,11 @@ object LanDiscoveryClient {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    private data class ProbeSocket(
+        val socket: DatagramSocket,
+        val targets: List<InetAddress>,
+    )
+
     /**
      * Scans the LAN for active AudioHub Publishers within [timeoutMs].
      */
@@ -57,6 +62,7 @@ object LanDiscoveryClient {
         retries: Int = DEFAULT_DISCOVERY_RETRIES,
         bindHost: String = "0.0.0.0",
         additionalBroadcastAddresses: List<String> = emptyList(),
+        lanInterfaces: List<NetworkUtils.LanInterfaceInfo>? = null,
     ): List<DiscoveredPublisher> {
         require(discoveryPort in 1..65535) { "Invalid discoveryPort: $discoveryPort" }
         require(timeoutMs >= 50L) { "timeoutMs must be >= 50" }
@@ -65,82 +71,116 @@ object LanDiscoveryClient {
         val found = LinkedHashMap<UUID, DiscoveredPublisher>()
         val removed = HashSet<UUID>()
 
-        val preferredLan = if (bindHost == "0.0.0.0" && broadcastAddress == "255.255.255.255") {
-            NetworkUtils.getPreferredLanInterface()
+        val activeLans = lanInterfaces ?: if (bindHost == "0.0.0.0" && broadcastAddress == "255.255.255.255") {
+            NetworkUtils.getLanInterfaces()
         } else {
-            null
+            emptyList()
         }
 
-        var socket: DatagramSocket? = null
+        val probeSockets = mutableListOf<ProbeSocket>()
         try {
-            socket = openBoundSocket(preferredLan?.localIpv4 ?: bindHost, bindHost)
+            if (activeLans.isNotEmpty()) {
+                val seenLocalIps = HashSet<String>()
+                for (lan in activeLans) {
+                    val targets = buildTargetAddresses(
+                        primaryBroadcast = broadcastAddress,
+                        subnetBroadcast = lan.broadcastIpv4,
+                        additionalBroadcasts = additionalBroadcastAddresses,
+                    )
+                    if (!seenLocalIps.add(lan.localIpv4)) {
+                        // Reuse the existing socket's additional targets if duplicate local IP was supplied
+                        continue
+                    }
+                    val sock = openBoundSocket(lan.localIpv4, bindHost)
+                    probeSockets.add(ProbeSocket(sock, targets))
+                }
+            } else {
+                val targets = buildTargetAddresses(
+                    primaryBroadcast = broadcastAddress,
+                    subnetBroadcast = null,
+                    additionalBroadcasts = additionalBroadcastAddresses,
+                )
+                probeSockets.add(ProbeSocket(openBoundSocket(bindHost, bindHost), targets))
+            }
 
             val discoverBytes = ProtocolCodec.encodeDiscovery(DiscoveryMessage.Discover(nonce = nonce))
-            val targetAddrs = buildTargetAddresses(
-                primaryBroadcast = broadcastAddress,
-                subnetBroadcast = preferredLan?.broadcastIpv4,
-                additionalBroadcasts = additionalBroadcastAddresses,
-            )
             val sendAttempts = retries.coerceAtLeast(1)
             val perSliceMs = (timeoutMs / sendAttempts).coerceAtLeast(40L)
-
             val recvBuf = ByteArray(ProtocolConstants.MAX_DISCOVERY_DATAGRAM + 64)
 
             for (attempt in 0 until sendAttempts) {
-                for (targetAddr in targetAddrs) {
-                    runCatching {
-                        socket.send(DatagramPacket(discoverBytes, discoverBytes.size, targetAddr, discoveryPort))
+                for (probe in probeSockets) {
+                    for (targetAddr in probe.targets) {
+                        runCatching {
+                            probe.socket.send(
+                                DatagramPacket(discoverBytes, discoverBytes.size, targetAddr, discoveryPort),
+                            )
+                        }
                     }
                 }
-                val sliceDeadline = System.currentTimeMillis() + perSliceMs
 
+                val sliceDeadline = System.currentTimeMillis() + perSliceMs
                 while (true) {
                     val remaining = sliceDeadline - System.currentTimeMillis()
                     if (remaining <= 0L) {
                         break
                     }
-                    socket.soTimeout = remaining.toInt().coerceAtLeast(10)
-                    val packet = DatagramPacket(recvBuf, recvBuf.size)
-                    try {
-                        socket.receive(packet)
-                    } catch (_: SocketTimeoutException) {
-                        break
-                    }
+                    val maxWaitPerSocket = if (probeSockets.size == 1) remaining else minOf(25L, remaining)
+                    var receivedAny = false
+                    for (probe in probeSockets) {
+                        val iterRemaining = sliceDeadline - System.currentTimeMillis()
+                        if (iterRemaining <= 0L) {
+                            break
+                        }
+                        probe.socket.soTimeout = minOf(maxWaitPerSocket, iterRemaining).toInt().coerceAtLeast(10)
+                        val packet = DatagramPacket(recvBuf, recvBuf.size)
+                        try {
+                            probe.socket.receive(packet)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        }
+                        receivedAny = true
 
-                    val msg = try {
-                        ProtocolCodec.decodeDiscovery(packet.data, packet.length)
-                    } catch (_: DiscoveryProtocolException) {
-                        continue
-                    }
+                        val msg = try {
+                            ProtocolCodec.decodeDiscovery(packet.data, packet.length)
+                        } catch (_: DiscoveryProtocolException) {
+                            continue
+                        }
 
-                    when (msg) {
-                        is DiscoveryMessage.Announce -> {
-                            if (msg.nonce != nonce || removed.contains(msg.streamId)) {
-                                continue
+                        when (msg) {
+                            is DiscoveryMessage.Announce -> {
+                                if (msg.nonce != nonce || removed.contains(msg.streamId)) {
+                                    continue
+                                }
+                                val senderIp = packet.address?.hostAddress ?: continue
+                                found[msg.streamId] = DiscoveredPublisher(
+                                    streamId = msg.streamId,
+                                    publisherName = msg.publisherName,
+                                    platform = msg.platform,
+                                    host = senderIp,
+                                    tcpPort = msg.tcpPort,
+                                    listeners = msg.listeners,
+                                    maxListeners = msg.maxListeners,
+                                )
                             }
-                            val senderIp = packet.address?.hostAddress ?: continue
-                            found[msg.streamId] = DiscoveredPublisher(
-                                streamId = msg.streamId,
-                                publisherName = msg.publisherName,
-                                platform = msg.platform,
-                                host = senderIp,
-                                tcpPort = msg.tcpPort,
-                                listeners = msg.listeners,
-                                maxListeners = msg.maxListeners,
-                            )
+                            is DiscoveryMessage.Bye -> {
+                                removed.add(msg.streamId)
+                                found.remove(msg.streamId)
+                            }
+                            is DiscoveryMessage.Discover -> Unit
                         }
-                        is DiscoveryMessage.Bye -> {
-                            removed.add(msg.streamId)
-                            found.remove(msg.streamId)
-                        }
-                        is DiscoveryMessage.Discover -> Unit
+                    }
+                    if (!receivedAny && probeSockets.size == 1) {
+                        break
                     }
                 }
             }
         } catch (t: Throwable) {
             AppLog.w(TAG, "LAN discovery scan failed: ${t.message}")
         } finally {
-            runCatching { socket?.close() }
+            for (probe in probeSockets) {
+                runCatching { probe.socket.close() }
+            }
         }
 
         return found.values.toList()

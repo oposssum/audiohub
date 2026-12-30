@@ -275,4 +275,56 @@ class AudioHubViewModelTest {
         assertEquals(3, vm.state.publisherStatus.listenersCount)
         assertEquals(5, vm.state.publisherStatus.maxListeners)
     }
+
+    @Test
+    fun switchModeToListen_autoTriggersDiscovery() {
+        val store = InMemorySettingsStore(defaultPublisherName = "Pixel 8").apply {
+            save(load().copy(mode = AppMode.BROADCAST))
+        }
+        var discoverCalls = 0
+        val vm = AudioHubViewModel(
+            settingsStore = store,
+            listenerGateway = FakeListenerGateway(),
+            broadcastGateway = FakeBroadcastGateway(),
+            discoveryGateway = DiscoveryGateway {
+                discoverCalls++
+                emptyList()
+            },
+            localIpProvider = { "192.168.1.25" },
+            isCellularOnlyProvider = { false },
+            discoveryExecutor = { task -> task.run() },
+        )
+
+        assertEquals(0, discoverCalls)
+        vm.switchMode(AppMode.LISTEN)
+        assertEquals(1, discoverCalls)
+    }
+
+    @Test
+    fun refreshDiscovery_showsWifiWarningAndSkipsScanWhenCellularOnly() {
+        val store = InMemorySettingsStore(defaultPublisherName = "Pixel 8")
+        var discoverCalls = 0
+        val vm = AudioHubViewModel(
+            settingsStore = store,
+            listenerGateway = FakeListenerGateway(),
+            broadcastGateway = FakeBroadcastGateway(),
+            discoveryGateway = DiscoveryGateway {
+                discoverCalls++
+                emptyList()
+            },
+            localIpProvider = { "10.120.44.12" },
+            isCellularOnlyProvider = { true },
+            discoveryExecutor = { task -> task.run() },
+        )
+
+        vm.refreshDiscovery()
+
+        assertEquals(0, discoverCalls)
+        assertFalse(vm.state.isScanning)
+        assertTrue(vm.state.discoveredPublishers.isEmpty())
+        assertTrue(
+            "Expected Wi-Fi warning, got: ${vm.state.validationMessage}",
+            vm.state.validationMessage.contains("Wi-Fi", ignoreCase = true),
+        )
+    }
 }
