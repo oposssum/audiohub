@@ -35,17 +35,18 @@ data class JitterBufferStats(
  * concealment, uint32 sequence wraparound handling, and zero-crossing clock-drift compensation.
  */
 class JitterBuffer(
-    val profile: BufferProfile = BufferProfile.STABLE_WIFI,
+    profile: BufferProfile = BufferProfile.STABLE_WIFI,
     targetFrames: Int = profile.targetFrames,
     maxFrames: Int = profile.maxFrames,
     private val maxLossConcealmentFrames: Int = 4,
     private val driftThresholdFrames: Double = 2.0,
     private val driftCooldownFrames: Int = 25,
 ) {
-    val targetFrames: Int = targetFrames
-    val maxFrames: Int = maxFrames
-
     private val lock = Any()
+    private var activeProfile: BufferProfile = profile
+    private var activeTargetFrames: Int = targetFrames
+    private var activeMaxFrames: Int = maxFrames
+
     private val queue = ArrayDeque<ByteArray>()
     private var isReady: Boolean = false
     private var lastSequence: Long? = null
@@ -71,11 +72,51 @@ class JitterBuffer(
         }
     }
 
+    val profile: BufferProfile
+        get() = synchronized(lock) { activeProfile }
+
+    val targetFrames: Int
+        get() = synchronized(lock) { activeTargetFrames }
+
+    val maxFrames: Int
+        get() = synchronized(lock) { activeMaxFrames }
+
     val ready: Boolean
         get() = synchronized(lock) { isReady }
 
     val bufferedFrames: Int
         get() = synchronized(lock) { queue.size }
+
+    /**
+     * Switches latency profile on the fly without resetting sequence tracking or disconnecting.
+     * Lowering latency trims oldest queued frames down to the new target so delay drops immediately.
+     */
+    fun setProfile(profile: BufferProfile) {
+        synchronized(lock) {
+            val previousTarget = activeTargetFrames
+            activeProfile = profile
+            activeTargetFrames = profile.targetFrames
+            activeMaxFrames = profile.maxFrames
+
+            val trimLimit = if (activeTargetFrames < previousTarget) {
+                activeTargetFrames
+            } else {
+                activeMaxFrames
+            }
+            while (queue.size > trimLimit) {
+                queue.removeFirst()
+                overflowDrops++
+            }
+            val depthCap = maxOf(queue.size, activeTargetFrames).toDouble()
+            if (emaDepth > depthCap) {
+                emaDepth = depthCap
+            }
+            if (!isReady && queue.size >= activeTargetFrames) {
+                isReady = true
+                emaDepth = queue.size.toDouble()
+            }
+        }
+    }
 
     /** Clears queued audio frames and resets sequence tracking and counters. */
     fun reset() {
@@ -83,7 +124,7 @@ class JitterBuffer(
             queue.clear()
             isReady = false
             lastSequence = null
-            emaDepth = targetFrames.toDouble()
+            emaDepth = activeTargetFrames.toDouble()
             framesSinceDriftAdjust = 0
             lostPackets = 0L
             lateOrDuplicate = 0L
@@ -133,7 +174,7 @@ class JitterBuffer(
                 appendBoundedLocked(payload.copyOf())
             }
 
-            if (!isReady && queue.size >= targetFrames) {
+            if (!isReady && queue.size >= activeTargetFrames) {
                 isReady = true
                 emaDepth = queue.size.toDouble()
             }
@@ -167,11 +208,11 @@ class JitterBuffer(
             if (framesSinceDriftAdjust >= driftCooldownFrames &&
                 frame.size >= 2 * ProtocolConstants.BYTES_PER_SAMPLE
             ) {
-                if (emaDepth >= targetFrames + driftThresholdFrames) {
+                if (emaDepth >= activeTargetFrames + driftThresholdFrames) {
                     frame = dropOneStereoSampleZeroCrossing(frame)
                     driftSamplesDropped++
                     framesSinceDriftAdjust = 0
-                } else if (emaDepth <= targetFrames - driftThresholdFrames && queue.isNotEmpty()) {
+                } else if (emaDepth <= activeTargetFrames - driftThresholdFrames && queue.isNotEmpty()) {
                     frame = insertOneStereoSampleZeroCrossing(frame)
                     driftSamplesInserted++
                     framesSinceDriftAdjust = 0
@@ -186,8 +227,8 @@ class JitterBuffer(
     fun stats(): JitterBufferStats = synchronized(lock) {
         JitterBufferStats(
             bufferedFrames = queue.size,
-            targetFrames = targetFrames,
-            maxFrames = maxFrames,
+            targetFrames = activeTargetFrames,
+            maxFrames = activeMaxFrames,
             ready = isReady,
             lostPackets = lostPackets,
             lateOrDuplicatePackets = lateOrDuplicate,
@@ -199,7 +240,7 @@ class JitterBuffer(
     }
 
     private fun appendBoundedLocked(frame: ByteArray) {
-        while (queue.size >= maxFrames) {
+        while (queue.size >= activeMaxFrames) {
             queue.removeFirst()
             overflowDrops++
         }

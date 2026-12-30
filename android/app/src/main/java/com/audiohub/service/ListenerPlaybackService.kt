@@ -371,19 +371,9 @@ class ListenerPlaybackService : Service() {
     }
 
     private fun changeProfile(profile: BufferProfile) {
-        val previousStatus = client?.status() ?: return
-        val wasActive = previousStatus.state != ListenerState.DISCONNECTED &&
-            previousStatus.state != ListenerState.ERROR
-        if (!wasActive || previousStatus.host.isBlank()) {
-            return
+        synchronized(runtimeLock) {
+            jitterBuffer?.setProfile(profile)
         }
-        startListening(
-            host = previousStatus.host,
-            port = previousStatus.tcpPort,
-            autoReconnect = configuredAutoReconnect,
-            profile = profile,
-            volume = configuredVolume,
-        )
     }
 
     private fun changeAutoReconnect(enabled: Boolean) {

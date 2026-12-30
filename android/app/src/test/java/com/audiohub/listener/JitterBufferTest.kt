@@ -247,4 +247,73 @@ class JitterBufferTest {
             JitterBuffer.applyVolumePcm16(raw, 2.5f)
         }
     }
+
+    @Test
+    fun setProfile_loweringLatencyTrimsOldestFramesImmediatelyAndKeepsSequenceTracking() {
+        val jb = JitterBuffer(profile = BufferProfile.STABLE_WIFI)
+        val frames = List(20) { idx -> makeSineFrame(idx * 5) }
+        frames.forEachIndexed { seq, frame ->
+            assertTrue(jb.pushPacket(seq.toLong(), frame))
+        }
+        assertTrue(jb.ready)
+        assertEquals(20, jb.bufferedFrames)
+
+        jb.setProfile(BufferProfile.LOW_LATENCY)
+
+        assertEquals(BufferProfile.LOW_LATENCY, jb.profile)
+        assertEquals(9, jb.targetFrames)
+        assertEquals(27, jb.maxFrames)
+        assertEquals(9, jb.bufferedFrames)
+        assertTrue(jb.ready)
+        val stats = jb.stats()
+        assertEquals(9, stats.targetFrames)
+        assertEquals(27, stats.maxFrames)
+        assertEquals(11L, stats.overflowDrops)
+        // Oldest 11 frames dropped -> next frame popped is sequence 11
+        assertArrayEquals(frames[11], jb.popFrame())
+        // Sequence tracking preserved -> duplicate seq 19 is rejected, seq 20 is accepted
+        assertFalse(jb.pushPacket(19L, frames[19]))
+        assertTrue(jb.pushPacket(20L, makeSineFrame(100)))
+    }
+
+    @Test
+    fun setProfile_raisingLatencyPreservesQueueAndAllowsLargerBuffer() {
+        val jb = JitterBuffer(profile = BufferProfile.LOW_LATENCY)
+        val frame = makeSineFrame()
+        for (seq in 0L until 10L) {
+            assertTrue(jb.pushPacket(seq, frame))
+        }
+        assertTrue(jb.ready)
+
+        jb.setProfile(BufferProfile.STABLE_WIFI)
+
+        assertEquals(BufferProfile.STABLE_WIFI, jb.profile)
+        assertEquals(20, jb.targetFrames)
+        assertEquals(60, jb.maxFrames)
+        assertEquals(10, jb.bufferedFrames)
+        assertTrue(jb.ready)
+        assertEquals(0L, jb.stats().overflowDrops)
+
+        // Filling beyond old maxFrames (27) should not overflow now
+        for (seq in 10L until 40L) {
+            assertTrue(jb.pushPacket(seq, frame))
+        }
+        assertEquals(40, jb.bufferedFrames)
+        assertEquals(0L, jb.stats().overflowDrops)
+    }
+
+    @Test
+    fun setProfile_loweringTargetWhilePrebufferingUnlocksReadyWhenEnoughFramesQueued() {
+        val jb = JitterBuffer(profile = BufferProfile.STABLE_WIFI)
+        val frame = makeSineFrame()
+        for (seq in 0L until 10L) {
+            assertTrue(jb.pushPacket(seq, frame))
+        }
+        assertFalse(jb.ready)
+
+        jb.setProfile(BufferProfile.LOW_LATENCY)
+
+        assertTrue(jb.ready)
+        assertEquals(9, jb.bufferedFrames)
+    }
 }
